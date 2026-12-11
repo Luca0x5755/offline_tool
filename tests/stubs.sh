@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 假的 apt-cache、apt-get、dpkg、systemctl、sudo：放在 $T/bin、排在 PATH 最前面。
 # 每次呼叫記一行到 $T/calls（指令與參數），測試從這裡看腳本做了什麼。
-# 本機版本由 $T/os-release（OFFLINE_OS_RELEASE 指向它）與 FAKE_ARCH 決定。
+# 本機版本代號由 $T/os-release（OFFLINE_OS_RELEASE 指向它）決定；假 dpkg 回報的架構固定是 amd64。
 
 make_stubs() {
   mkdir -p "$T/bin"
@@ -34,7 +34,7 @@ SH
 
   cat >"$T/bin/dpkg" <<'SH'
 #!/usr/bin/env bash
-if [[ "$1" == --print-architecture ]]; then echo "${FAKE_ARCH:-amd64}"; exit 0; fi
+if [[ "$1" == --print-architecture ]]; then echo amd64; exit 0; fi
 echo "dpkg $*" >>"$CALLS"
 exit "${FAKE_DPKG_RC:-0}"
 SH
