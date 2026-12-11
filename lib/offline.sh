@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 離線包共用邏輯：本機版本、離線包檔名、相依解析與下載、打包、檢查、安全解包、dpkg 安裝。
 # 各套件腳本在 lib/ops-lib.sh 之後 source 本檔。只定義函式，source 時沒有副作用。
-# 函式失敗時在 stderr 說明原因並回非 0，由呼叫端決定怎麼收尾（記 fail 或 die）。
+# 函式失敗時在 stderr 說明原因並回非 0，由呼叫端決定怎麼收尾（記 fail 或 die）；
+# 例外：install_debs 在操作者取消確認時直接 die。
 
 # offline_release：印出本機的「版本代號-架構」，例 noble-amd64。
 # os-release 路徑可由 OFFLINE_OS_RELEASE 覆寫（測試用）。
