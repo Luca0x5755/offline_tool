@@ -187,4 +187,44 @@ test_subcommand_tags_are_pinned() {
 install [提權]" "$(sed -n 's/^  \([a-z][a-z-]*\) *\(\[[^]]*\]\).*/\1 \2/p' <<<"$OUT")"
 }
 
+# 整個 repo 常用 USB 帶，路徑可能含空白或中文。
+test_build_accepts_path_with_space_and_cjk() {
+  make_stubs noble
+  docker build --tar "$T/USB 碟/docker-offline-noble-amd64.tar.gz"
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_file "$T/USB 碟/docker-offline-noble-amd64.tar.gz"
+}
+
+test_install_accepts_path_with_space_and_cjk() {
+  make_stubs noble
+  mkdir -p "$T/USB 碟"
+  make_bundle "$T/USB 碟/docker-offline-noble-amd64.tar.gz"
+  docker install -y --tar "$T/USB 碟/docker-offline-noble-amd64.tar.gz"
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$(cat "$CALLS")" "dpkg -i"
+}
+
+test_install_help_is_not_blocked_by_elevation() {
+  make_stubs noble
+  FAKE_SUDO_DENY=1 docker install --help
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$OUT" "用法：docker.sh"
+}
+
+test_install_without_tar_and_terminal_exits_2() {
+  make_stubs noble
+  docker install -y
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "--tar"
+  assert_not_contains "$(cat "$CALLS")" "dpkg -i"
+}
+
+test_install_honours_env_var_for_tar() {
+  make_stubs noble
+  make_bundle "$T/docker-offline-noble-amd64.tar.gz"
+  DOCKER_OFFLINE_TAR="$T/docker-offline-noble-amd64.tar.gz" docker install -y
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$(cat "$CALLS")" "dpkg -i"
+}
+
 run_tests

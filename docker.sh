@@ -187,11 +187,22 @@ as_root() {
 # 離線包內容：docker.io 與 docker-compose-v2（及全部相依）。
 DOCKER_PKGS=(docker.io docker-compose-v2)
 
-# valid_tar_path 路徑：只收白名單字元、不以 - 開頭（避免被當成選項）。不合格時 stdout 印理由。
+# valid_tar_path 路徑：不以 - 開頭（避免被當成選項）、不含換行。空白與中文照收：repo 常放在 USB 碟上，
+# 路徑一律加引號使用。不合格時 stdout 印理由。
 valid_tar_path() {
-  [[ "$1" =~ ^[A-Za-z0-9._/~+-]+$ && "$1" != -* ]] && return 0
-  echo "路徑只能含英數與 . _ / ~ + -，且不能以 - 開頭"
+  [[ "$1" != -* && "$1" != *$'\n'* ]] && return 0
+  echo "路徑不能以 - 開頭，也不能含換行"
   return 1
+}
+
+# 子命令的暫存目錄；EXIT 時由 cleanup_work_dir 清掉。用函式而不是把路徑嵌進 trap 字串，路徑含引號也清得掉。
+WORK_DIR=""
+cleanup_work_dir() { if [[ -n "$WORK_DIR" ]]; then rm -rf -- "$WORK_DIR"; fi; }
+
+# make_work_dir 前綴：建立暫存目錄放進 WORK_DIR，離開時自動清除。
+make_work_dir() {
+  WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/$1.XXXXXX") || die "建立暫存目錄失敗"
+  trap cleanup_work_dir EXIT
 }
 
 # check_build_tar 路徑：build 的輸出檔名必須是本機版本的標準檔名，install 才能靠檔名比對版本。
@@ -239,9 +250,8 @@ cmd_build() {
     --default "$REPO_DIR/dist/$(bundle_name docker "$RELEASE")" --check check_build_tar \
     "離線包要寫到哪裡？放在 dist/ 會隨 repo 一起帶到離線主機："
   tar=$ASK_VALUE
-  stage=$(mktemp -d "${TMPDIR:-/tmp}/docker-offline.XXXXXX") || die "建立暫存目錄失敗"
-  # shellcheck disable=SC2064 # 現在就展開：離開時要清的是這個目錄
-  trap "rm -rf '$stage'" EXIT
+  make_work_dir docker-offline
+  stage=$WORK_DIR
   mapfile -t pkgs < <(resolve_deps "${DOCKER_PKGS[@]}" || true)
   ((${#pkgs[@]})) || { fail "解析相依"; finish; }
   pass "解析相依：${#pkgs[@]} 個套件"
@@ -257,8 +267,11 @@ cmd_build() {
 }
 
 cmd_install() {
+  # --help 不受提權擋：先於 require_elevation 處理（其餘參數仍在提權之後解析）。
+  local a
+  for a in "$@"; do if [[ "$a" == -h || "$a" == --help ]]; then usage; return 0; fi; done
   require_elevation
-  local dry=0 tar="" dir debs=() f
+  local dry=0 tar="" rc=0
   while (($#)); do
     case "$1" in
       --dry-run) dry=1 ;;
@@ -279,22 +292,13 @@ cmd_install() {
     --default "$REPO_DIR/dist/$(bundle_name docker "$RELEASE")" --check check_install_tar \
     "要安裝哪個 Docker 離線包？須是在 $RELEASE 上打包的："
   tar=$ASK_VALUE
-  dir=$(mktemp -d "${TMPDIR:-/tmp}/docker-install.XXXXXX") || die "建立暫存目錄失敗"
-  # shellcheck disable=SC2064 # 現在就展開：離開時要清的是這個目錄
-  trap "rm -rf '$dir'" EXIT
-  unpack_offline_tar "$tar" "$dir" || die "離線包無法安全解開：$tar" "重新複製離線包，或在【有網路的電腦】重跑 build"
-  for f in "$dir"/*.deb; do debs+=("$f"); done
-  pass "離線包：${#debs[@]} 個套件"
+  make_work_dir docker-install
+  unpack_offline_tar "$tar" "$WORK_DIR" || die "離線包無法安全解開：$tar" "重新複製離線包，或在【有網路的電腦】重跑 build"
+  pass "離線包已解開"
 
   step "安裝套件"
-  printf '將以 dpkg -i 安裝：\n' >&2
-  printf '  %s\n' "${debs[@]##*/}" >&2
-  # 提問先講後果，再問要不要做；--dry-run 不問。
-  if ((!dry)); then
-    confirm_change "以上套件會裝進本機；比系統現有版本新的相依套件會一併升級系統套件。安裝？" ||
-      die "已取消" "沒有安裝任何套件"
-  fi
-  as_root "$dry" dpkg -i "${debs[@]}" || { fail "dpkg -i"; finish; }
+  install_debs "$dry" "$WORK_DIR" || rc=$?
+  if ((rc)); then fail "dpkg -i（結束碼 $rc）"; finish; fi
   pass "dpkg -i"
 
   step "啟用 docker 服務"

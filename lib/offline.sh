@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 離線包共用邏輯：本機版本、離線包檔名、相依解析與下載、打包、檢查、安全解包。
+# 離線包共用邏輯：本機版本、離線包檔名、相依解析與下載、打包、檢查、安全解包、dpkg 安裝。
 # 各套件腳本在 lib/ops-lib.sh 之後 source 本檔。只定義函式，source 時沒有副作用。
 # 函式失敗時在 stderr 說明原因並回非 0，由呼叫端決定怎麼收尾（記 fail 或 die）。
 
@@ -103,4 +103,21 @@ pack_offline() {
   rm -f "$tmp"
   echo "✗ 打包失敗，未產生 $out（既有檔案保持原樣）" >&2
   return 1
+}
+
+# install_debs DRY 目錄：列出目錄內的 .deb、確認後經 as_root 以 dpkg -i 安裝；回傳 dpkg 的結束碼。
+# 用到 ops-lib 的 confirm_change、die 與腳本分派器的 as_root（各套件腳本都逐字帶著）。
+# DRY=1 只印指令、不確認；操作者取消時 die（結束碼 1）。
+install_debs() {
+  local dry=$1 dir=$2 debs=()
+  debs=("$dir"/*.deb)
+  [[ -e "${debs[0]}" ]] || { echo "✗ $dir 內沒有任何 .deb" >&2; return 1; }
+  printf '將以 dpkg -i 安裝：\n' >&2
+  printf '  %s\n' "${debs[@]##*/}" >&2
+  # 提問先講後果，再問要不要做；--dry-run 不問。
+  if ((!dry)); then
+    confirm_change "以上套件會裝進本機；比系統現有版本新的相依套件會一併升級系統套件。安裝？" ||
+      die "已取消" "沒有安裝任何套件"
+  fi
+  as_root "$dry" dpkg -i "${debs[@]}"
 }

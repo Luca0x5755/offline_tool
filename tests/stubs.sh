@@ -47,6 +47,7 @@ SH
 
   cat >"$T/bin/sudo" <<'SH'
 #!/usr/bin/env bash
+[[ -z "${FAKE_SUDO_DENY:-}" ]] || exit 1
 while [[ "${1:-}" == -* ]]; do shift; done
 [[ $# -gt 0 ]] || exit 0
 echo "sudo $*" >>"$CALLS"
