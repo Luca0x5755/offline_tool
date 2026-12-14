@@ -1,0 +1,7 @@
+# Docker 上游 docker-ce 套組（套件定義檔 packages/docker.sh 會在容器內加入 Docker 官方 apt 來源）。
+# 沒寫版本就取製作當下的最新版；要固定大版本可寫 docker-ce=5:27.*。
+docker-ce
+docker-ce-cli
+containerd.io
+docker-buildx-plugin
+docker-compose-plugin
