@@ -1,7 +1,7 @@
 # offline_tool
 
 在【有網路的電腦】製作 Ubuntu 套件的離線包，連同整個 repo 帶到斷網的【離線主機】安裝。
-一種套件一支腳本；目前有 `docker.sh`。詞彙見 [GLOSSARY.md](GLOSSARY.md)，結構的理由見 [ADR 0001](docs/adr/0001-one-script-per-package-with-shared-lib.md)。
+一種套件一支腳本；目前有 `docker.sh`。詞彙見 [GLOSSARY.md](GLOSSARY.md)，結構的理由見 [docs/adr/](docs/adr/)。
 
 > apt、dpkg、systemd 的真實動作只用假指令測過，尚未在實機試跑。
 
