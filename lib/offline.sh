@@ -52,7 +52,7 @@ download_debs() {
   (cd "$stage" && apt-get download "$@") || { echo "✗ apt-get download 失敗" >&2; return 1; }
 }
 
-# check_offline_tar 檔案：確認離線包可以安全解開——gzip tar、至少一個條目、每個條目都是扁平的 .deb 檔名
+# check_offline_tar 檔案：確認離線包可以安全解開——gzip tar、至少一個 .deb、每個條目都是扁平的 .deb 檔名或固定檔名 versions.txt／SHA256SUMS
 # （只含 [A-Za-z0-9._+~%-]，%3a 是 epoch 的檔名編碼；./x.deb、sub/x.deb、../x.deb、/abs/x.deb 都被拒絕），
 # 且每個條目都是一般檔案（拒絕 symlink、hardlink、目錄、裝置）。
 check_offline_tar() {
@@ -67,9 +67,10 @@ check_offline_tar() {
     return 1
   fi
   while IFS= read -r name; do
-    [[ "$name" =~ ^[A-Za-z0-9._+~%-]+\.deb$ ]] ||
-      { echo "✗ 離線包含不合規的條目（只接受扁平的 .deb 檔名）：$name" >&2; return 1; }
+    [[ "$name" =~ ^[A-Za-z0-9._+~%-]+\.deb$ || "$name" == versions.txt || "$name" == SHA256SUMS ]] ||
+      { echo "✗ 離線包含不合規的條目（只接受扁平的 .deb、versions.txt、SHA256SUMS）：$name" >&2; return 1; }
   done <<<"$names"
+  grep -q '\.deb$' <<<"$names" || { echo "✗ 離線包內沒有任何 .deb：$f" >&2; return 1; }
   while IFS= read -r t; do
     i=$((i + 1))
     [[ "$t" == "-" ]] ||
@@ -88,7 +89,7 @@ unpack_offline_tar() {
   rm -f "$copy"
 }
 
-# pack_offline 來源目錄 輸出：把來源目錄內的 *.deb 打成扁平的 tar.gz。先寫同目錄的暫存檔、
+# pack_offline 來源目錄 輸出：把來源目錄內的 *.deb，以及存在的 versions.txt、SHA256SUMS，打成扁平的 tar.gz。先寫同目錄的暫存檔、
 # 檢查通過才 mv 過去；任何一步失敗都清掉暫存檔，既有的輸出檔原樣保留。
 pack_offline() {
   local src=$1 out=$2 f tmp names=()
@@ -96,6 +97,9 @@ pack_offline() {
     [[ -e "$f" ]] && names+=("${f##*/}")
   done
   ((${#names[@]})) || { echo "✗ $src 內沒有任何 .deb，不打包" >&2; return 1; }
+  for f in versions.txt SHA256SUMS; do
+    [[ -f "$src/$f" ]] && names+=("$f")
+  done
   mkdir -p "$(dirname "$out")" || return 1
   tmp="$(mktemp "$out.XXXXXX")" || return 1
   if tar czf "$tmp" -C "$src" -- "${names[@]}" && check_offline_tar "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$out"; then

@@ -60,6 +60,32 @@ test_rejects_plain_tar_without_gzip() {
   rejects "$T/x.tar.gz" "不是 gzip"
 }
 
+test_accepts_versions_and_sha256sums_next_to_debs() {
+  mkdir "$T/s" && touch "$T/s/a.deb" "$T/s/versions.txt" "$T/s/SHA256SUMS"
+  tar_of "$T/ok.tar.gz" "$T/s" a.deb versions.txt SHA256SUMS
+  check_offline_tar "$T/ok.tar.gz" || _t_fail "含 versions.txt 與 SHA256SUMS 的離線包被拒絕"
+}
+
+test_rejects_bundle_without_any_deb() {
+  mkdir "$T/s" && touch "$T/s/versions.txt" "$T/s/SHA256SUMS"
+  tar_of "$T/x.tar.gz" "$T/s" versions.txt SHA256SUMS
+  rejects "$T/x.tar.gz" "沒有任何 .deb"
+}
+
+test_rejects_look_alike_of_the_fixed_names() {
+  mkdir "$T/s" && touch "$T/s/a.deb" "$T/s/versions.txt.bak"
+  tar_of "$T/x.tar.gz" "$T/s" a.deb versions.txt.bak
+  rejects "$T/x.tar.gz" "不合規的條目"
+}
+
+test_pack_includes_versions_and_sha256sums_when_present() {
+  mkdir "$T/s" && touch "$T/s/a.deb" "$T/s/versions.txt" "$T/s/SHA256SUMS"
+  pack_offline "$T/s" "$T/out.tar.gz" || _t_fail "打包失敗"
+  assert_eq "SHA256SUMS
+a.deb
+versions.txt" "$(tar tzf "$T/out.tar.gz" | LC_ALL=C sort)"
+}
+
 test_rejects_empty_tar() {
   mkdir "$T/s"
   tar czf "$T/x.tar.gz" -C "$T/s" -T /dev/null

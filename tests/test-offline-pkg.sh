@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR source-path=SCRIPTDIR/.. disable=SC2031
+# SC2031：$T 由 run_tests 在每個測試的子 shell 內設定，測試本身就跑在那個子 shell 裡。
+# offline-pkg.sh 的行程層級測試：把腳本與 lib/ 複製到 $T/repo（整個 repo 本來就是一起搬動的），
+# 在副本裡建 sets/，PATH 前放假 docker，只看結束碼、輸出、假指令的呼叫紀錄與 dist/ 下的產物。
+# 真的容器內會發生什麼不在這裡驗；容器內腳本見 tests/lib/test-build-in-container.sh。
+# 執行：bash tests/test-offline-pkg.sh（Linux／WSL）
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/assert.sh"
+. "$TESTS_DIR/stubs.sh"
+
+# setup_repo [目錄]：複製腳本與 lib/ 到目錄（預設 $T/repo），建好 sets/web.list；REPO_COPY 指向它。
+setup_repo() {
+  REPO_COPY=${1:-$T/repo}
+  mkdir -p "$REPO_COPY/sets"
+  cp "$REPO/offline-pkg.sh" "$REPO_COPY/"
+  cp -r "$REPO/lib" "$REPO_COPY/"
+  printf '# 網站主機要裝的套件\njq\n\n  curl  \n# 結尾註解\n' >"$REPO_COPY/sets/web.list"
+}
+
+# offline_pkg 參數...：無終端機執行副本裡的 offline-pkg.sh；結果放在 RC、OUT、ERR。
+# SCRIPT_PATH 有值時，腳本在那個 PATH 下跑（make_safe_path 造的，沒有真的 docker 或 dpkg）。
+offline_pkg() {
+  (
+    if [[ -n "${SCRIPT_PATH:-}" ]]; then PATH=$SCRIPT_PATH; fi
+    "$REPO_COPY/offline-pkg.sh" "$@"
+  ) </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  OUT="$(cat "$T/out")"
+  ERR="$(cat "$T/err")"
+}
+
+BUNDLE=web-offline-noble-amd64.tar.gz
+
+test_build_writes_bundle_named_after_set_release_and_arch() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_file "$REPO_COPY/dist/$BUNDLE"
+}
+
+test_bundle_is_flat_debs_plus_versions_and_sha256sums() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  assert_eq "SHA256SUMS
+a_1.0_amd64.deb
+b_1%3a2.0_amd64.deb
+versions.txt" "$(tar tzf "$REPO_COPY/dist/$BUNDLE" | LC_ALL=C sort)"
+}
+
+test_bundle_checksums_verify_after_unpacking() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  mkdir "$T/x" && tar xzf "$REPO_COPY/dist/$BUNDLE" -C "$T/x"
+  (cd "$T/x" && sha256sum -c --quiet SHA256SUMS) || _t_fail "SHA256SUMS 驗不過"
+  assert_eq "a 1.0
+b 2:2.0" "$(cat "$T/x/versions.txt")"
+}
+
+test_container_receives_only_package_names_from_the_list() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  local line
+  line=$(grep '^docker run' "$CALLS")
+  assert_eq "jq curl" "${line#* bash /build.sh /out }" "空行、註解行、行首尾空白都該在主機端濾掉"
+}
+
+test_build_runs_in_ubuntu_container_of_the_release_and_leaves_host_apt_alone() {
+  make_stubs jammy
+  setup_repo
+  offline_pkg build --set web --release noble
+  assert_contains "$(grep '^docker run' "$CALLS")" " --rm "
+  assert_contains "$(grep '^docker run' "$CALLS")" " ubuntu:noble bash /build.sh "
+  assert_not_contains "$(cat "$CALLS")" "apt-get"
+  assert_not_contains "$(cat "$CALLS")" "apt-cache"
+}
+
+test_build_hands_the_operators_uid_and_gid_to_the_container() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  local line
+  line=$(grep '^docker run' "$CALLS")
+  assert_contains "$line" "HOST_UID=$(id -u)"
+  assert_contains "$line" "HOST_GID=$(id -g)"
+}
+
+test_bundle_belongs_to_the_operator() {
+  if ((EUID == 0)); then
+    printf '    SKIP：以 root 跑測試時擁有者檢查恆真，沒有驗到東西\n' >&2
+    return 0
+  fi
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  assert_eq "$(id -u)" "$(stat -c %u "$REPO_COPY/dist/$BUNDLE")" "離線包擁有者"
+  assert_eq "$(id -u)" "$(stat -c %u "$REPO_COPY/dist")" "dist/ 擁有者"
+}
+
+test_build_never_uses_sudo() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  offline_pkg build --set web --release noble --dry-run
+  FAKE_DOCKER_INFO_FAIL=1 offline_pkg build --set web --release noble
+  FAKE_DOCKER_RUN_FAIL=1 offline_pkg build --set web --release noble
+  SCRIPT_PATH=$(make_safe_path docker) offline_pkg build --set web --release noble
+  assert_not_contains "$(cat "$CALLS")" "sudo"
+}
+
+test_build_fails_with_fix_when_docker_is_missing() {
+  make_stubs noble
+  setup_repo
+  SCRIPT_PATH=$(make_safe_path docker) offline_pkg build --set web --release noble
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "[FAIL]"
+  assert_contains "$ERR" "docker"
+  assert_contains "$ERR" "sudo usermod -aG docker \$USER"
+  assert_no_file "$REPO_COPY/dist/$BUNDLE"
+}
+
+test_build_fails_with_fix_when_docker_info_fails() {
+  make_stubs noble
+  setup_repo
+  FAKE_DOCKER_INFO_FAIL=1 offline_pkg build --set web --release noble
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "[FAIL]"
+  assert_contains "$ERR" "sudo usermod -aG docker \$USER"
+  assert_not_contains "$(cat "$CALLS")" "docker run"
+  assert_no_file "$REPO_COPY/dist/$BUNDLE"
+}
+
+test_build_fails_without_bundle_when_container_run_fails() {
+  make_stubs noble
+  setup_repo
+  FAKE_DOCKER_RUN_FAIL=1 offline_pkg build --set web --release noble
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "[FAIL]"
+  assert_no_file "$REPO_COPY/dist/$BUNDLE"
+}
+
+test_dry_run_prints_commands_but_calls_no_docker_and_writes_nothing() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble --dry-run
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$OUT" "+ docker run"
+  assert_eq "" "$(cat "$CALLS")" "假指令一個都不該被呼叫"
+  assert_no_file "$REPO_COPY/dist"
+}
+
+test_bundle_arch_follows_dpkg_when_present() {
+  make_stubs noble
+  setup_repo
+  FAKE_DPKG_ARCH=arm64 offline_pkg build --set web --release noble --dry-run
+  assert_contains "$OUT" "web-offline-noble-arm64.tar.gz"
+}
+
+test_bundle_arch_maps_uname_x86_64_without_dpkg() {
+  make_stubs noble
+  setup_repo
+  SCRIPT_PATH=$(make_safe_path dpkg) FAKE_UNAME_M=x86_64 offline_pkg build --set web --release noble --dry-run
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$OUT" "web-offline-noble-amd64.tar.gz"
+}
+
+test_bundle_arch_maps_uname_aarch64_without_dpkg() {
+  make_stubs noble
+  setup_repo
+  SCRIPT_PATH=$(make_safe_path dpkg) FAKE_UNAME_M=aarch64 offline_pkg build --set web --release noble --dry-run
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$OUT" "web-offline-noble-arm64.tar.gz"
+}
+
+test_build_rejects_unknown_architecture_without_dpkg() {
+  make_stubs noble
+  setup_repo
+  SCRIPT_PATH=$(make_safe_path dpkg) FAKE_UNAME_M=riscv64 offline_pkg build --set web --release noble --dry-run
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "riscv64"
+}
+
+test_build_without_set_or_release_and_terminal_exits_2() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --release noble
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "--set"
+  offline_pkg build --set web
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "--release"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+test_build_rejects_unknown_set() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set nope --release noble
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "nope"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+test_build_rejects_unsupported_release_and_lists_supported_ones() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release focal
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "focal"
+  assert_contains "$ERR" "jammy"
+  assert_contains "$ERR" "noble"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+test_build_rejects_set_name_that_escapes_sets_dir() {
+  make_stubs noble
+  setup_repo
+  printf 'jq\n' >"$REPO_COPY/outside.list"
+  offline_pkg build --set ../outside --release noble
+  assert_eq 2 "$RC"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+test_build_rejects_set_with_no_packages() {
+  make_stubs noble
+  setup_repo
+  printf '# 只有註解\n\n' >"$REPO_COPY/sets/empty.list"
+  offline_pkg build --set empty --release noble
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "empty"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+# 整個 repo 常用 USB 帶，路徑可能含空白或中文。
+test_build_works_from_repo_path_with_space_and_cjk() {
+  make_stubs noble
+  setup_repo "$T/USB 碟/repo"
+  offline_pkg build --set web --release noble
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_file "$REPO_COPY/dist/$BUNDLE"
+}
+
+test_install_is_not_implemented_yet() {
+  make_stubs noble
+  setup_repo
+  offline_pkg install
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "尚未實作"
+}
+
+test_help_exits_0_without_terminal() {
+  make_stubs noble
+  setup_repo
+  offline_pkg --help
+  assert_eq 0 "$RC"
+  assert_contains "$OUT" "用法：offline-pkg.sh"
+}
+
+test_no_subcommand_without_terminal_exits_2() {
+  make_stubs noble
+  setup_repo
+  offline_pkg
+  assert_eq 2 "$RC"
+}
+
+test_unknown_option_subcommand_and_argument_exit_2() {
+  make_stubs noble
+  setup_repo
+  offline_pkg --bogus
+  assert_eq 2 "$RC" "未知選項"
+  offline_pkg bogus
+  assert_eq 2 "$RC" "未知子命令"
+  offline_pkg build --bogus
+  assert_eq 2 "$RC" "build 未知參數"
+}
+
+# 標籤是給操作者看的承諾：build 要連網；install 會停機、要提權。
+test_subcommand_tags_are_pinned_in_help() {
+  make_stubs noble
+  setup_repo
+  offline_pkg --help
+  assert_eq "build [連網]
+install [停機 提權]" "$(sed -n 's/^  \([a-z][a-z-]*\) *\(\[[^]]*\]\).*/\1 \2/p' <<<"$OUT")"
+}
+
+test_menu_shows_the_same_tags() {
+  make_stubs noble
+  setup_repo
+  local rows
+  rows=$(
+    # shellcheck disable=SC2034 # offline-pkg.sh 讀它決定不跑 main
+    OFFLINE_PKG_LIB=1
+    # shellcheck source=offline-pkg.sh
+    . "$REPO_COPY/offline-pkg.sh"
+    menu_items
+  )
+  assert_contains "$rows" "build"
+  assert_contains "$rows" "[連網]"
+  assert_contains "$rows" "[停機 提權]"
+}
+
+run_tests

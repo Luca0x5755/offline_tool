@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+#/ 用法：offline-pkg.sh [子命令] [選項]
+#/ 在【有網路的電腦】為一個套件組製作離線包，連同 repo 帶到【離線主機】安裝。
+#/ 不帶參數且有終端機時進入選單；帶子命令時直接執行（可供排程與其他腳本呼叫）。
+#/
+#/ 子命令：
+#/   build   [連網]      為套件組製作離線包
+#/   install [停機 提權] 在離線主機安裝離線包
+#/
+#/ 子命令名稱後的 [..] 是標籤，提醒挑選前該知道的事。
+#/
+#/ build：在【有網路的電腦】執行，需要 docker（操作者在 docker 群組裡，不用 sudo）。
+#/ 在 ubuntu:<版本代號> 容器內為套件組下載全部套件與相依的 .deb，寫出
+#/ dist/<套件組>-offline-<版本代號>-<架構>.tar.gz；離線包只能裝在同版本代號與架構的離線主機上。
+#/   --set 名稱       套件組，讀 sets/<名稱>.list（每行一個套件，空行與 # 開頭的行忽略）
+#/   --release 代號   離線主機的 Ubuntu 版本代號，支援：jammy、noble
+#/   --dry-run        只印將執行的指令，不下載、不寫檔
+#/
+#/ install：尚未實作。
+#/
+#/ 選項：
+#/   -h, --help   顯示這份說明
+#/
+#/ 結束碼：0 完成、1 失敗或操作者取消、2 用法錯誤
+#
+# 離線套件腳本（ops-script 結構；說明與排查見 README.md）。
+#   - 子命令表就是上方的 `#/` 行：--help 逐字印出它們，選單與分派解析同一批行。
+#   - ops-lib 在 lib/ops-lib.sh，離線包共用邏輯在 lib/offline.sh（ADR 0001：整個 repo 帶到離線主機）；
+#     容器內執行的腳本是 lib/build-in-container.sh（ADR 0004：只在容器裡製作）。
+#   - 測試接縫：OFFLINE_PKG_LIB=1。
+
+# 拒絕被 source：set -e 與 exit 會汙染操作者的 shell。要載入請用測試接縫。
+# 守衛放在 set 之前，被擋時呼叫端的 shell 選項不會被動到。
+if [[ "${BASH_SOURCE[0]}" != "$0" && "${OFFLINE_PKG_LIB:-}" != "1" ]]; then
+  printf '✗ 不可 source 這支腳本\n    請直接執行；要在測試中載入函式，設定 OFFLINE_PKG_LIB=1\n' >&2
+  return 1
+fi
+
+# 嚴格模式只是安全網：重要的失敗一律自己攔下、用 die 回報，不靠 set -e 報錯。
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for _lib in ops-lib offline; do
+  if [[ ! -f "$REPO_DIR/lib/$_lib.sh" ]]; then
+    printf '✗ 缺少 lib/%s.sh\n    這支腳本要和整個 repo 一起帶（含 lib/ 目錄），不能只帶單一檔案\n' "$_lib" >&2
+    exit 1
+  fi
+done
+# shellcheck source=lib/ops-lib.sh
+. "$REPO_DIR/lib/ops-lib.sh"
+# shellcheck source=lib/offline.sh
+. "$REPO_DIR/lib/offline.sh"
+
+# 絕對路徑：腳本中途 cd 之後，--help、選單與分派仍讀得到自己。
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/${BASH_SOURCE[0]##*/}"
+SCRIPT_NAME="${SELF##*/}"
+
+# --help 的唯一來源：檔頭的 `#/` 行（去掉前綴）。
+usage() { sed -n 's/^#\/ \{0,1\}//p' "$SELF"; }
+usage_error() { usage >&2; die_with 2 "$@"; }
+
+# 子命令表：只認「#/」加三個空格縮排、接小寫名稱的行。
+table_rows() { sed -n 's/^#\/   \([a-z][a-z0-9-]*\)[[:space:]].*$/\1/p' "$SELF"; }
+table_desc() { sed -n "s/^#\/   $1[[:space:]]\{1,\}//p" "$SELF"; }
+
+# 子命令標籤：子命令列的描述以「[詞 詞]」開頭就是標籤，詞由作者自由命名、只給人看。
+# 選單照宣告順序印並補齊欄位；`#/` 列要手動補空白對齊，--help 原樣印。
+
+# tag_list 名稱：照宣告順序印出該列的標籤，每行一個；沒有標籤不印。
+tag_list() {
+  local line words=()
+  line=$(table_desc "$1" | sed -n 's/^\[\([^]]*\)\].*$/\1/p')
+  if read -ra words <<<"$line"; then :; fi
+  if ((${#words[@]})); then printf '%s\n' "${words[@]}"; fi
+}
+
+# tag_cell 名稱：選單與 --help 共用的標籤文字，例 `[停機 提權]`；沒有標籤印空字串。
+tag_cell() {
+  local words=()
+  mapfile -t words < <(tag_list "$1")
+  ((${#words[@]})) || return 0
+  printf '[%s]' "${words[*]}"
+}
+
+# cell_width 文字：顯示欄寬。ASCII 一字 1 欄；其餘當中日韓字（C locale 下 3 位元組、顯示 2 欄），近似值、夠補空白。
+cell_width() {
+  local LC_ALL=C s=$1 ascii
+  ascii=${s//[^ -~]/}
+  printf '%d' "$(((${#s} - ${#ascii}) * 2 / 3 + ${#ascii}))"
+}
+
+# menu_items：選單的項目，每列「名稱 標籤欄 描述」，依子命令表順序；編號由 select_one 加上。
+# 最後多一列「help 顯示說明」給 select_one --help-with 畫成 0 號列，與子命令列同一套欄位。
+# table_desc 吃掉名稱後的所有空白，所以標籤欄由這裡補齊到全表最寬；全表都沒有標籤就不留這一欄。
+menu_items() {
+  local name w maxw=0
+  while IFS= read -r name; do
+    w=$(cell_width "$(tag_cell "$name")")
+    if ((w > maxw)); then maxw=$w; fi
+  done < <(table_rows)
+  while IFS= read -r name; do
+    menu_row "$maxw" "$name" "$(tag_cell "$name")" "$(table_desc "$name" | sed 's/^\[[^]]*\] *//')"
+  done < <(table_rows)
+  menu_row "$maxw" help "" "顯示說明"
+}
+
+# menu_row 標籤欄寬 名稱 標籤欄 描述：排一列選單；欄寬 0 表示全表沒有標籤，不留這一欄。
+menu_row() {
+  if (($1)); then
+    printf '%-10s %s%*s %s\n' "$2" "$3" "$(($1 - $(cell_width "$3")))" "" "$4"
+  else
+    printf '%-10s %s\n' "$2" "$4"
+  fi
+}
+
+# run_menu [轉交給子命令的參數...]：子命令選單就是一次 select_one；選了就先印等價指令再執行，取消 exit 1。
+# 取消直接 exit、呼叫端不以 `||` 接它：函式在 `||` 左側時 errexit 失效，子命令失敗會被吞掉。
+# shellcheck disable=SC2120 # 轉交參數是選配：主流程不帶，測試與擴充才帶
+run_menu() {
+  local idx name items=()
+  mapfile -t items < <(menu_items)
+  idx=$(select_one --help-with usage "要做什麼？" "${items[@]}") || exit 1
+  name=$(table_rows | sed -n "${idx}p")
+  printf '→ %s %s%s\n' "$SCRIPT_NAME" "$name" "${*:+ $*}"
+  run_command "$name" "$@"
+}
+
+# 身分探針：EUID 是唯讀變數、測試改不了，所以包成函式，測試覆寫它（比照 _is_tty）。
+_is_root() { ((EUID == 0)); }
+
+# refuse_sudo_run：以 sudo 跑整支（root 且有 SUDO_USER）一律拒絕，不分子命令；真正的 root（排程、容器、CI）照常放行。
+# 整支以 root 跑，寫進 repo 與家目錄的檔案會變成 root 所有，所以分派器在進任何子命令前擋。
+refuse_sudo_run() {
+  _is_root && [[ -n "${SUDO_USER:-}" ]] || return 0
+  die_with 2 "不要用 sudo 執行這支腳本：整支以 root 跑，寫進 repo 與家目錄的檔案會變成 root 所有" \
+    "需要 root 的指令由腳本自己經 sudo 執行；改用：$(print_resume 2>&1)"
+}
+
+# require_elevation：需要 root 的子命令在第一行呼叫，密碼提示出現在任何動作之前。
+# 沒有終端機時只試免密碼（sudo -n），不卡在密碼提示；--dry-run 不豁免：呼叫早於子命令解析參數。
+require_elevation() {
+  local name=${RESUME_CMD:-?}
+  _is_root && return 0
+  if _is_tty 0; then
+    sudo -v || die "無法取得 sudo 憑證，子命令 $name 沒有執行" "確認密碼與 sudo 權限後重跑"
+    return 0
+  fi
+  sudo -n true 2>/dev/null && return 0
+  die_with 2 "子命令 $name 需要提權，但沒有終端機可輸入 sudo 密碼" \
+    "在 sudoers 為這支腳本用到的指令設定 NOPASSWD" "或在終端機執行：$(print_resume 2>&1)"
+}
+
+run_command() {
+  local name=$1
+  shift
+  RESUME_CMD=$name; RESUME_ARGS=("$@")
+  # 整行精確比對；不用空白拼接，否則含空白的名稱會同時對上兩列。
+  if ! table_rows | grep -Fx -- "$name" >/dev/null; then
+    usage_error "未知子命令：$name" "用 --help 查看可用的子命令"
+  fi
+  refuse_sudo_run
+  "cmd_${name//-/_}" "$@"
+}
+
+# run DRY 指令...：先印將執行的指令；DRY=1 時到此為止。會改系統的動作都走它。
+run() {
+  local dry=$1
+  shift
+  printf '+ %s\n' "$*"
+  if [[ "$dry" != 1 ]]; then "$@"; fi
+}
+
+# as_root DRY 指令...：只有這一行以 root 執行，其餘留在操作者身分，寫出的檔案歸操作者。用法同 run。
+# 已是 root 就不加 sudo；沒有終端機加 -n，不卡在密碼提示（憑證已由 require_elevation 先取得）。
+# build 不提權、不會呼叫它；留著給 install 使用。
+as_root() {
+  local dry=$1
+  shift
+  if _is_root; then run "$dry" "$@"; return; fi
+  if _is_tty 0; then run "$dry" sudo "$@"; return; fi
+  run "$dry" sudo -n "$@"
+}
+
+# ---- 離線包 ----
+
+# 支援的 Ubuntu 版本代號（寫死在腳本；ADR 0004：一次 build 只做一個）。
+SUPPORTED_RELEASES=(jammy noble)
+
+# 子命令的暫存目錄；EXIT 時由 cleanup_work_dir 清掉。用函式而不是把路徑嵌進 trap 字串，路徑含引號也清得掉。
+WORK_DIR=""
+cleanup_work_dir() { if [[ -n "$WORK_DIR" ]]; then rm -rf -- "$WORK_DIR"; fi; }
+
+# make_work_dir 前綴：建立暫存目錄放進 WORK_DIR，離開時自動清除。
+make_work_dir() {
+  WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/$1.XXXXXX") || die "建立暫存目錄失敗"
+  trap cleanup_work_dir EXIT
+}
+
+# host_arch：印出有網路的電腦的架構（離線包只能裝在同架構的離線主機）。
+# 有 dpkg 就問它；沒有（非 Ubuntu／Debian 系的電腦）就依 uname -m 對應成 dpkg 的名稱。
+host_arch() {
+  local arch m
+  if command -v dpkg >/dev/null 2>&1; then
+    arch=$(dpkg --print-architecture 2>/dev/null) || arch=""
+    [[ "$arch" =~ ^[a-z0-9]+$ ]] || die "讀不出本機架構（dpkg --print-architecture）"
+    printf '%s\n' "$arch"
+    return 0
+  fi
+  m=$(uname -m)
+  case "$m" in
+    x86_64) printf 'amd64\n' ;;
+    aarch64 | arm64) printf 'arm64\n' ;;
+    *) die "不支援的本機架構：$m" "離線包只支援 amd64 與 arm64" ;;
+  esac
+}
+
+# read_set 名稱：把 sets/<名稱>.list 的套件名讀進 SET_PKGS。空行與 # 開頭的行忽略、去掉行首尾空白。
+# 套件名只收 apt 的套件名字元；版本指定（名稱=版本）尚未支援，不當成套件名傳下去（也避免被當成 apt 選項）。
+SET_PKGS=()
+read_set() {
+  local file="$REPO_DIR/sets/$1.list" line n=0
+  SET_PKGS=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    if [[ -z "$line" || "$line" == "#"* ]]; then continue; fi
+    [[ "$line" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] ||
+      die_with 2 "套件組 $1 第 $n 行不是有效的套件名：$line" "每行一個套件名（小寫英數與 . + -）；版本指定尚未支援"
+    SET_PKGS+=("$line")
+  done <"$file"
+  ((${#SET_PKGS[@]})) || die_with 2 "套件組 $1 沒有任何套件：$file" "每行寫一個套件名"
+}
+
+cmd_build() {
+  local dry=0 set="" release="" arch r ok=0 stage bundle out
+  while (($#)); do
+    case "$1" in
+      --dry-run) dry=1 ;;
+      --set)
+        shift
+        [[ $# -gt 0 ]] || usage_error "--set 缺少值" "例：--set web"
+        set=$1 ;;
+      --release)
+        shift
+        [[ $# -gt 0 ]] || usage_error "--release 缺少值" "例：--release noble"
+        release=$1 ;;
+      -h | --help) usage; return 0 ;;
+      *) usage_error "build 未知的參數：$1" "可用的選項：--set、--release、--dry-run" ;;
+    esac
+    shift
+  done
+  [[ -n "$set" ]] || die_with 2 "缺少 --set" "指定套件組名稱，例：--set web（讀 sets/web.list）"
+  [[ -n "$release" ]] || die_with 2 "缺少 --release" "指定離線主機的 Ubuntu 版本代號，例：--release noble"
+  for r in "${SUPPORTED_RELEASES[@]}"; do if [[ "$r" == "$release" ]]; then ok=1; fi; done
+  ((ok)) || die_with 2 "不支援的版本代號：$release" "支援的版本代號：${SUPPORTED_RELEASES[*]}"
+  # 名稱只收單純的檔名字元，--set ../x 不能跳出 sets/。
+  [[ "$set" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f "$REPO_DIR/sets/$set.list" ]] ||
+    die_with 2 "找不到套件組：$set" "套件組清單放在 sets/<名稱>.list"
+  read_set "$set"
+  arch=$(host_arch)
+  bundle=$(bundle_name "$set" "$release-$arch")
+  out="$REPO_DIR/dist/$bundle"
+
+  step "檢查 docker"
+  if ((dry)); then
+    run 1 docker info
+    skip "--dry-run 不檢查 docker"
+  else
+    if ! command -v docker >/dev/null 2>&1; then
+      fail "找不到 docker 指令"
+      printf '    %s\n' "安裝 docker，再執行 sudo usermod -aG docker \$USER 並重新登入（build 不用 sudo，也不改動這台電腦的 apt）" >&2
+      finish
+    fi
+    if ! docker info >/dev/null 2>&1; then
+      fail "docker 無法使用（docker info 失敗）"
+      printf '    %s\n' "確認 docker 服務已啟動；若是權限不足，執行 sudo usermod -aG docker \$USER 後重新登入" >&2
+      finish
+    fi
+    pass "docker 可用"
+  fi
+
+  step "在 ubuntu:$release 容器內下載 ${SET_PKGS[*]} 與相依套件"
+  if ((dry)); then stage="${TMPDIR:-/tmp}/offline-pkg.XXXXXX"; else make_work_dir offline-pkg; stage=$WORK_DIR; fi
+  # 容器內是 root（apt 需要），寫完由 build-in-container.sh 把 $stage chown 回操作者；
+  # 之後打包在這裡以操作者身分做，所以 dist/ 下的檔案歸操作者，全程不經 sudo。
+  if run "$dry" docker run --rm -e "HOST_UID=$(id -u)" -e "HOST_GID=$(id -g)" \
+    -v "$stage:/out" -v "$REPO_DIR/lib/build-in-container.sh:/build.sh:ro" \
+    "ubuntu:$release" bash /build.sh /out "${SET_PKGS[@]}"; then
+    pass "下載"
+  else
+    fail "下載（docker run 失敗）"
+    finish
+  fi
+
+  step "打包離線包"
+  if run "$dry" pack_offline "$stage" "$out"; then
+    pass "離線包：$out"
+  else
+    fail "打包"
+  fi
+  finish
+}
+
+cmd_install() {
+  die "install 尚未實作" "目前只有 build；離線主機的安裝流程之後加入"
+}
+
+main() {
+  case "${1:-}" in
+    -h | --help) usage ;;
+    "")
+      if _is_tty 0; then
+        # shellcheck disable=SC2119 # 主流程沒有要轉交的參數；參數只給測試與擴充用
+        run_menu
+      else
+        usage_error "未指定子命令" "帶上子命令，或在終端機中執行以進入選單"
+      fi
+      ;;
+    -*) usage_error "未知選項：$1" "用 --help 查看用法" ;;
+    *) run_command "$@" ;;
+  esac
+}
+
+if [[ "${OFFLINE_PKG_LIB:-}" != "1" ]]; then main "$@"; fi
