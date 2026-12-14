@@ -1,14 +1,8 @@
-# 以套件組製作離線包，在離線主機用 apt 安裝或升級
+# offline-bundles
 
-## Why
+`offline-pkg.sh build` 在 `ubuntu:<版本代號>` 容器內，依 `sets/<名稱>.list` 解析相依並下載，製成扁平的離線包（.deb、`versions.txt`、`SHA256SUMS`）寫到 `dist/`；套件定義檔 `packages/<套件>.sh` 可宣告上游來源（核對金鑰指紋後只加在容器內）與 `post_install`。`offline-pkg.sh install` 在離線主機驗證 `SHA256SUMS` 後，以暫存目錄的本地來源讓 apt 安裝或升級，不寫入 `/etc/apt`，最後依清單順序執行 `post_install`。
 
-同一批離線主機要部署一組固定的套件（如 docker-ce、jq），內容會隨時間改變，套件也要定期更新以修補漏洞。
-現在一個離線包只能裝一種套件、不能選版本、製作機必須和離線主機同版本，安裝用 `dpkg -i` 可能把系統套件降版。
-
-## Scope
-
-入口腳本 `offline-pkg.sh`（`build`、`install`）、套件組清單 `sets/<名稱>.list`、套件定義檔 `packages/<套件>.sh`
-（第一個是 `packages/docker.sh`，上游 docker-ce 套組）、`lib/offline.sh` 的離線包格式與檢查、README、測試。
+服務對象：在有網路的電腦製作離線包、帶到離線主機部署或更新同一組套件的操作者。
 
 ## Promises
 
@@ -38,26 +32,10 @@
 - PR-CLI-01 — `--help </dev/null` 結束碼 0；不帶參數且無終端機結束碼 2；未知子命令或參數結束碼 2。
 - PR-CLI-02 — 選單與 `--help` 顯示 `build [連網]` 與 `install [停機 提權]`。
 
-## Out of scope
+## 驗證
 
-- 整台離線主機的系統套件更新（離線版 apt upgrade）：規模屬另一個工具，等套件組做法上線後再評估。
-- 離線包簽章：需先決定金鑰管理。
-- 自動移除套件組拿掉的套件，以及在離線主機記錄套件組：不做，README 寫手動清理步驟。
-- 跨架構製作（qemu）、podman、一次 build 多個版本代號、`--step` 分步模式。
-- 舊 `docker.sh` 與舊離線包檔名的相容。
-
-## Decisions
-
-- 一支入口腳本＋套件定義檔＋套件組清單 → [ADR 0002](../adr/0002-one-entry-script-with-package-definitions-and-sets.md)
-- 用 apt 從暫存本地來源安裝 → [ADR 0003](../adr/0003-install-with-apt-from-a-temporary-local-source.md)
-- 只在容器裡製作 → [ADR 0004](../adr/0004-build-only-inside-an-ubuntu-container.md)
-- 整個 repo 帶到離線主機、離線包放 dist/ → [ADR 0001](../adr/0001-carry-whole-repo-with-bundles-in-dist.md)
-- 入口命名 `offline-pkg.sh`（避免與 `lib/offline.sh` 混淆）；否決 `offline.sh`。
-- Docker 只用上游 docker-ce 套組；否決保留 Ubuntu docker.io 或兩者並存（腳本與測試加倍）。
-- 版本代號支援清單寫死在入口腳本；否決從有網路的電腦讀取。
-- 不支援 `--step`；否決分步模式（步驟少，接續指令整個重跑即可）。
-
-## Open questions
-
-- 清單的 `名稱=版本` 萬用字元要用 apt 原生語法，還是 build 時以 `apt-cache madison` 前綴比對換成確切版本？兩者的 epoch（`5:`）處理不同；實作前在 noble 容器實測決定。
-- `apt-ftparchive` 不在離線主機上時怎麼辦（apt-utils 未裝的最小系統）：失敗並說明，或改用離線包內附？
+- `tests/test-offline-pkg.sh`
+- `tests/test-offline-pkg-terminal.sh`
+- `tests/test-packages.sh`
+- `tests/lib/test-build-in-container.sh`
+- `tests/lib/test-offline.sh`
