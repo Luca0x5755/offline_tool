@@ -120,4 +120,14 @@ docker
 執行中的容器會停止" "$got"
 }
 
+test_shipped_docker_set_lists_exactly_the_packages_the_definition_owns() {
+  local got
+  got=$(grep -v '^[[:space:]]*\(#\|$\)' "$REPO/sets/docker.list" | sed 's/=.*//')
+  assert_eq "docker-ce
+docker-ce-cli
+containerd.io
+docker-buildx-plugin
+docker-compose-plugin" "$got" "sets/docker.list 的套件（literal；定義檔的 PKG_PACKAGES 由上一則測試釘住）"
+}
+
 run_tests

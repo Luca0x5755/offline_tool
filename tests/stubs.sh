@@ -11,19 +11,10 @@ make_stubs() {
   printf 'NAME="Ubuntu"\nVERSION_CODENAME=%s\n' "${1:-noble}" >"$T/os-release"
   export OFFLINE_OS_RELEASE="$T/os-release" CALLS="$T/calls" PATH="$T/bin:$PATH"
 
+  # 假 apt-cache：入口腳本主機端不該呼叫它，只記錄呼叫讓測試斷言「一次都沒被呼叫」。
   cat >"$T/bin/apt-cache" <<'SH'
 #!/usr/bin/env bash
 echo "apt-cache $*" >>"$CALLS"
-[[ -z "${FAKE_APTCACHE_FAIL:-}" ]] || exit 100
-cat <<'OUT'
-docker.io
-  Depends: containerd
-  Depends: <virtual-thing>
-containerd
-docker-compose-v2
-<virtual-thing>
-libc6:i386
-OUT
 SH
 
   # 假 apt-get：download 放假 .deb；update 只記錄；install 與 install -s（模擬）看 FAKE_APT_* 開關。

@@ -941,4 +941,16 @@ test_menu_shows_the_same_tags() {
   assert_contains "$rows" "[停機 提權]"
 }
 
+# 隨 repo 出貨的 sets/docker.list：複製真實檔案進副本，不在測試裡另寫一份。
+# 預期的套件名是 Docker 官方文件列出的 docker-ce 套組（literal，不從定義檔讀回來比）。
+test_shipped_docker_set_builds_with_the_upstream_docker_packages() {
+  make_stubs noble
+  setup_repo
+  cp "$REPO/sets/docker.list" "$REPO_COPY/sets/docker.list"
+  offline_pkg build --set docker --release noble --dry-run
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$OUT$ERR" "docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+  assert_contains "$OUT$ERR" "--repo https://download.docker.com/linux/ubuntu"
+}
+
 run_tests

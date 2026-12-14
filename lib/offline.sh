@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# 離線包共用邏輯：本機版本、離線包檔名、相依解析與下載、打包、檢查、安全解包、dpkg 安裝。
-# 各套件腳本在 lib/ops-lib.sh 之後 source 本檔。只定義函式，source 時沒有副作用。
-# 函式失敗時在 stderr 說明原因並回非 0，由呼叫端決定怎麼收尾（記 fail 或 die）；
-# 例外：install_debs 在操作者取消確認時直接 die。
+# 離線包共用邏輯：本機版本、離線包檔名、打包、檢查、安全解包。
+# 入口腳本 offline-pkg.sh 在 lib/ops-lib.sh 之後 source 本檔。只定義函式，source 時沒有副作用。
+# 函式失敗時在 stderr 說明原因並回非 0，由呼叫端決定怎麼收尾（記 fail 或 die）。
 
 # offline_release：印出本機的「版本代號-架構」，例 noble-amd64。
 # os-release 路徑可由 OFFLINE_OS_RELEASE 覆寫（測試用）。
@@ -15,7 +14,7 @@ offline_release() {
   printf '%s-%s\n' "$codename" "$arch"
 }
 
-# bundle_name 名稱 版本：離線包的標準檔名，例 docker-offline-noble-amd64.tar.gz。
+# bundle_name 名稱 版本：離線包的標準檔名，例 web-offline-noble-amd64.tar.gz。
 bundle_name() { printf '%s-offline-%s.tar.gz\n' "$1" "$2"; }
 
 # bundle_release 名稱 路徑：從標準檔名讀出「版本代號-架構」；不是 <名稱>-offline-<代號>-<架構>.tar.gz 回非 0。
@@ -23,33 +22,6 @@ bundle_release() {
   local base=${2##*/}
   [[ "$base" =~ ^"$1"-offline-([a-z]+-[a-z0-9]+)\.tar\.gz$ ]] || return 1
   printf '%s\n' "${BASH_REMATCH[1]}"
-}
-
-# parse_dep_pkgs：從 `apt-cache depends --recurse` 的 stdin 取出要下載的實體套件名（排序去重）。
-# 只收整行就是一個套件名的頂層行：縮排行（Depends:）不是頂層；<虛擬套件> 以 < 開頭；
-# libc6:i386 這類其他架構含冒號，丟棄。沒有任何套件名回非 0。
-parse_dep_pkgs() {
-  local out
-  out="$(grep -E '^[A-Za-z0-9][A-Za-z0-9.+-]*$' | LC_ALL=C sort -u)" || true
-  [[ -n "$out" ]] || return 1
-  printf '%s\n' "$out"
-}
-
-# resolve_deps 套件...：stdout 每行一個要下載的套件（含列出的套件本身與全部相依）。
-resolve_deps() {
-  local deps
-  # 先收進變數再解析：行程替換會吞掉 apt-cache 的結束碼。
-  deps="$(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
-    --no-breaks --no-replaces --no-enhances "$@")" ||
-    { echo "✗ 解析 $* 的相依失敗（apt-cache depends）" >&2; return 1; }
-  parse_dep_pkgs <<<"$deps" || { echo "✗ 解析不到 $* 的任何套件" >&2; return 1; }
-}
-
-# download_debs 目錄 套件...：在目錄下 apt-get download 列出的套件。
-download_debs() {
-  local stage=$1
-  shift
-  (cd "$stage" && apt-get download "$@") || { echo "✗ apt-get download 失敗" >&2; return 1; }
 }
 
 # check_offline_tar 檔案：確認離線包可以安全解開——gzip tar、至少一個 .deb、每個條目都是扁平的 .deb 檔名或固定檔名 versions.txt／SHA256SUMS
@@ -108,21 +80,4 @@ pack_offline() {
   rm -f "$tmp"
   echo "✗ 打包失敗，未產生 $out（既有檔案保持原樣）" >&2
   return 1
-}
-
-# install_debs DRY 目錄：列出目錄內的 .deb、確認後經 as_root 以 dpkg -i 安裝；回傳 dpkg 的結束碼。
-# 用到 ops-lib 的 confirm_change、die 與腳本分派器的 as_root（各套件腳本都逐字帶著）。
-# DRY=1 只印指令、不確認；操作者取消時 die（結束碼 1）。
-install_debs() {
-  local dry=$1 dir=$2 debs=()
-  debs=("$dir"/*.deb)
-  [[ -e "${debs[0]}" ]] || { echo "✗ $dir 內沒有任何 .deb" >&2; return 1; }
-  printf '將以 dpkg -i 安裝：\n' >&2
-  printf '  %s\n' "${debs[@]##*/}" >&2
-  # 提問先講後果，再問要不要做；--dry-run 不問。
-  if ((!dry)); then
-    confirm_change "以上套件會裝進本機；比系統現有版本新的相依套件會一併升級系統套件。安裝？" ||
-      die "已取消" "沒有安裝任何套件"
-  fi
-  as_root "$dry" dpkg -i "${debs[@]}"
 }

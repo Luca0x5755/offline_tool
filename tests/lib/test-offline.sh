@@ -116,9 +116,12 @@ test_bundle_release_rejects_other_names() {
   done
 }
 
-test_parse_dep_pkgs_keeps_only_real_top_level_packages() {
-  assert_eq "a
-b" "$(printf 'b\n  Depends: c\n<virt>\nlibc6:i386\na\nb\n' | parse_dep_pkgs)"
+# 安裝改走 apt 暫存來源（ADR 0003），一次 dpkg 安裝全部 .deb 的舊路徑與其相依解析函式不該再被載入。
+test_removed_dpkg_path_helpers_are_not_defined() {
+  local f
+  for f in install_debs resolve_deps parse_dep_pkgs download_debs; do
+    if declare -F "$f" >/dev/null; then _t_fail "不該再定義：$f"; fi
+  done
 }
 
 run_tests
