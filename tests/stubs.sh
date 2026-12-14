@@ -42,14 +42,13 @@ while ((i < ${#args[@]})); do
   case "$a" in
     -o) i=$((i + 1)) ;;
     -s) sim=1 ;;
-    download | update | install) mode=$a ;;
+    update | install) mode=$a ;;
     -*) ;;
     *) names+=("$a") ;;
   esac
   i=$((i + 1))
 done
 case "$mode" in
-  download) for p in "${names[@]}"; do : >"${p}_1.0_amd64.deb"; done ;;
   update) ;;
   install)
     if ((sim)); then
@@ -76,7 +75,6 @@ SH
 #!/usr/bin/env bash
 if [[ "$1" == --print-architecture ]]; then echo "${FAKE_DPKG_ARCH:-amd64}"; exit 0; fi
 echo "dpkg $*" >>"$CALLS"
-exit "${FAKE_DPKG_RC:-0}"
 SH
 
   cat >"$T/bin/systemctl" <<'SH'
