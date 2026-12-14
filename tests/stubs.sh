@@ -186,3 +186,13 @@ make_verified_bundle() {
   done
   (cd "$src" && sha256sum -- *.deb >SHA256SUMS && tar czf "$out" -- *.deb versions.txt SHA256SUMS)
 }
+
+# setup_repo [目錄]：複製腳本與 lib/ 到目錄（預設 $T/repo），建好 sets/web.list；REPO_COPY 指向它。
+setup_repo() {
+  REPO_COPY=${1:-$T/repo}
+  mkdir -p "$REPO_COPY/sets"
+  cp "$REPO/offline-pkg.sh" "$REPO_COPY/"
+  cp -r "$REPO/lib" "$REPO_COPY/"
+  cp -r "$REPO/packages" "$REPO_COPY/"
+  printf '# 網站主機要裝的套件\njq\n\n  curl  \n# 結尾註解\n' >"$REPO_COPY/sets/web.list"
+}

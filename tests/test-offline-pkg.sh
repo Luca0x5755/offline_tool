@@ -9,16 +9,6 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/assert.sh"
 . "$TESTS_DIR/stubs.sh"
 
-# setup_repo [目錄]：複製腳本與 lib/ 到目錄（預設 $T/repo），建好 sets/web.list；REPO_COPY 指向它。
-setup_repo() {
-  REPO_COPY=${1:-$T/repo}
-  mkdir -p "$REPO_COPY/sets"
-  cp "$REPO/offline-pkg.sh" "$REPO_COPY/"
-  cp -r "$REPO/lib" "$REPO_COPY/"
-  cp -r "$REPO/packages" "$REPO_COPY/"
-  printf '# 網站主機要裝的套件\njq\n\n  curl  \n# 結尾註解\n' >"$REPO_COPY/sets/web.list"
-}
-
 # offline_pkg 參數...：無終端機執行副本裡的 offline-pkg.sh；結果放在 RC、OUT、ERR。
 # SCRIPT_PATH 有值時，腳本在那個 PATH 下跑（make_safe_path 造的，沒有真的 docker 或 dpkg）。
 offline_pkg() {
@@ -103,7 +93,7 @@ test_set_naming_any_docker_package_adds_the_upstream_repo_for_the_container_only
   for pkg in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; do
     : >"$CALLS"
     printf 'jq\n%s\n' "$pkg" >"$REPO_COPY/sets/dk.list"
-    offline_pkg build --set dk --release noble
+    offline_pkg build --set dk --release noble -y
     assert_eq 0 "$RC" "$pkg：結束碼；stderr：$ERR"
     line=$(grep '^docker run' "$CALLS")
     assert_contains "$line" " /out $DOCKER_REPO_ARG jq $pkg" "$pkg 要觸發 --repo，且在套件參數之前"
@@ -304,13 +294,81 @@ test_build_without_set_or_release_and_terminal_exits_2() {
   assert_not_contains "$(cat "$CALLS")" "docker"
 }
 
-test_build_rejects_unknown_set() {
+test_build_rejects_unknown_set_and_lists_the_valid_sets() {
   make_stubs noble
   setup_repo
+  printf 'jq\n' >"$REPO_COPY/sets/db.list"
+  printf 'jq\n' >"$REPO_COPY/sets/has space.list"
   offline_pkg build --set nope --release noble
   assert_eq 2 "$RC"
   assert_contains "$ERR" "nope"
+  assert_contains "$ERR" "web"
+  assert_contains "$ERR" "db"
+  assert_not_contains "$ERR" "has space" "名稱不合規的清單不列入"
   assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+test_build_with_no_sets_at_all_exits_2_and_says_where_lists_live() {
+  make_stubs noble
+  setup_repo
+  rm -f "$REPO_COPY"/sets/*.list
+  offline_pkg build --set web --release noble
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "沒有任何套件組"
+  assert_contains "$ERR" "sets/<名稱>.list"
+  offline_pkg build --release noble
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "沒有任何套件組"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+# 造一個舊的離線包：12 MB、修改日期 2026-12-01；內容全是零，好比對位元組有沒有變。
+make_old_bundle() {
+  mkdir -p "$REPO_COPY/dist"
+  truncate -s 12M "$REPO_COPY/dist/$BUNDLE"
+  touch -d 2026-12-01 "$REPO_COPY/dist/$BUNDLE"
+  OLD_SUM=$(sha256sum "$REPO_COPY/dist/$BUNDLE")
+}
+
+test_build_over_an_existing_bundle_without_yes_and_terminal_exits_2_and_keeps_it() {
+  make_stubs noble
+  setup_repo
+  make_old_bundle
+  offline_pkg build --set web --release noble
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "-y"
+  assert_eq "$OLD_SUM" "$(sha256sum "$REPO_COPY/dist/$BUNDLE")" "舊離線包不能被動"
+  assert_eq "2026-12-01" "$(date -r "$REPO_COPY/dist/$BUNDLE" +%F)"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+test_build_over_an_existing_bundle_with_yes_replaces_it_without_asking() {
+  make_stubs noble
+  setup_repo
+  make_old_bundle
+  offline_pkg build --set web --release noble -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_not_contains "$ERR" "覆寫"
+  tar tzf "$REPO_COPY/dist/$BUNDLE" >/dev/null || _t_fail "新的離線包應該是可讀的 tar.gz"
+}
+
+test_build_dry_run_over_an_existing_bundle_never_asks_and_keeps_it() {
+  make_stubs noble
+  setup_repo
+  make_old_bundle
+  offline_pkg build --set web --release noble --dry-run
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_not_contains "$ERR" "覆寫"
+  assert_eq "$OLD_SUM" "$(sha256sum "$REPO_COPY/dist/$BUNDLE")"
+  assert_not_contains "$(cat "$CALLS")" "docker run"
+}
+
+test_build_without_an_existing_bundle_needs_no_yes() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_not_contains "$ERR" "覆寫"
 }
 
 test_build_rejects_unsupported_release_and_lists_supported_ones() {
