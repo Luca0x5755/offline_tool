@@ -25,5 +25,17 @@ PKG_REPO_COMPONENT="stable"
 # shellcheck disable=SC2034
 PKG_PACKAGES=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
 
-# 安裝後動作（ISSUE-005 才實作）；約定：接收 $dry、不呼叫 die 或 exit、以回傳值表示失敗。
-post_install() { :; }
+# 升級這個定義檔的套件會讓服務重啟：install 在確認前警告（ADR 0002）。
+# 服務名與影響只用來組警告文字，live-restore 不在這裡設定。
+# shellcheck disable=SC2034
+INTERRUPTS_SERVICE=1
+# shellcheck disable=SC2034
+PKG_SERVICE_NAME="docker"
+# shellcheck disable=SC2034
+PKG_INTERRUPT_NOTE="執行中的容器會停止"
+
+# 安裝後動作；約定：接收 $dry、不呼叫 die 或 exit、以回傳值表示失敗。
+# 重跑結果相同：systemctl enable --now 對已啟用且執行中的服務不會有任何改變。
+post_install() {
+  as_root "$1" systemctl enable --now docker
+}

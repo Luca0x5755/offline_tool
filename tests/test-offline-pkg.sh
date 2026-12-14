@@ -552,6 +552,217 @@ test_install_fails_when_apt_install_fails() {
   assert_contains "$ERR" "[FAIL]"
 }
 
+# ---- 安裝後動作與服務警告（ISSUE-005）----
+
+# 行號：第一個符合的 $CALLS 行；找不到印空字串。
+call_line() { grep -n -- "$1" "$CALLS" | head -n1 | cut -d: -f1; }
+
+test_install_with_the_docker_definition_enables_the_docker_service_after_apt_install() {
+  make_stubs noble
+  setup_repo
+  printf 'jq\ndocker-ce\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" jq docker-ce
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  local inst svc
+  inst=$(call_line '^apt-get .* install -y')
+  svc=$(call_line '^systemctl enable --now docker')
+  [[ -n "$inst" && -n "$svc" && "$inst" -lt "$svc" ]] || _t_fail "systemctl 要在 apt 安裝之後" "$(cat "$CALLS")"
+}
+
+# 全文裡第一個含該片段的行號；找不到印空字串。
+line_of() { grep -n -F -- "$2" <<<"$1" | head -n1 | cut -d: -f1; }
+
+test_install_warns_before_the_install_step_when_upgrading_a_package_that_interrupts_a_service() {
+  make_stubs noble
+  setup_repo
+  printf 'jq\ndocker-ce\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" jq docker-ce
+  FAKE_APT_UPGRADE=docker-ce offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$ERR" "警告：docker 服務會重啟，執行中的容器會停止（將升級：docker-ce）"
+  local listed warned stepped
+  listed=$(line_of "$ERR" "將升級（括號內是目前版本）：")
+  warned=$(line_of "$ERR" "警告：")
+  stepped=$(line_of "$ERR" "== 安裝套件")
+  [[ -n "$listed" && -n "$warned" && -n "$stepped" && "$listed" -lt "$warned" && "$warned" -lt "$stepped" ]] ||
+    _t_fail "警告要在「將升級」清單之後、安裝步驟標題之前" "$ERR"
+}
+
+test_install_does_not_warn_when_the_service_package_is_a_fresh_install() {
+  make_stubs noble
+  setup_repo
+  printf 'jq\ndocker-ce\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" jq docker-ce
+  FAKE_APT_UPGRADE=jq offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$ERR" "將升級（括號內是目前版本）：" "有升級，只是升級的不是會中斷服務的套件"
+  assert_not_contains "$ERR" "警告："
+}
+
+test_install_does_not_warn_when_nothing_is_upgraded() {
+  make_stubs noble
+  setup_repo
+  printf 'jq\ndocker-ce\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" jq docker-ce
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_not_contains "$ERR" "警告："
+}
+
+test_install_does_not_warn_when_the_upgraded_package_belongs_to_a_definition_without_the_declaration() {
+  make_stubs noble
+  setup_repo
+  fake_def a pa
+  printf 'pa\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" pa
+  FAKE_APT_UPGRADE=pa offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$ERR" "  pa (0.9)"
+  assert_not_contains "$ERR" "警告："
+}
+
+# fake_def 名稱 套件 動作：在副本 repo 造一個定義檔，post_install 把「名稱 dry=<收到的值>」記到 $CALLS 後執行動作（例：return 1、exit 3）。
+fake_def() {
+  # shellcheck disable=SC2016 # 單引號是故意的：$1、$CALLS 要寫進定義檔，由執行時展開
+  printf 'PKG_PACKAGES=(%s)\npost_install() { echo "post_install:%s dry=$1" >>"$CALLS"; %s; }\n' "$2" "$1" "${3:-return 0}" \
+    >"$REPO_COPY/packages/$1.sh"
+}
+
+# post_install 紀錄（依呼叫順序）。
+post_install_calls() { grep '^post_install:' "$CALLS" || true; }
+
+# 三個定義檔，清單順序（pc、pa、pb）刻意和字母序（pa、pb、pc）與定義檔名順序（a、b、c）都相反。
+setup_three_defs() {
+  make_stubs noble
+  setup_repo
+  fake_def a pa "$1"
+  fake_def b pb "${2:-return 0}"
+  fake_def c pc "${3:-return 0}"
+  printf 'jq\npc\npa\npb\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" jq pa pb pc
+}
+
+test_install_runs_post_install_in_set_list_order_once_each_after_apt_install() {
+  setup_three_defs "return 0"
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_eq "post_install:c dry=0
+post_install:a dry=0
+post_install:b dry=0" "$(post_install_calls)"
+  local inst first
+  inst=$(call_line '^apt-get .* install -y')
+  first=$(call_line '^post_install:')
+  [[ -n "$inst" && -n "$first" && "$inst" -lt "$first" ]] || _t_fail "post_install 要在 apt 安裝之後" "$(cat "$CALLS")"
+  assert_not_contains "$(cat "$CALLS")" "systemctl" "清單沒有 docker 套件，docker 的定義檔不該執行"
+}
+
+test_install_one_failing_post_install_is_a_fail_and_the_others_still_run() {
+  setup_three_defs "return 0" "return 1"
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC" "結束碼"
+  assert_eq "post_install:c dry=0
+post_install:a dry=0
+post_install:b dry=0" "$(post_install_calls)" "最後一個失敗，前面的都跑過"
+  assert_contains "$ERR" "[PASS] 安裝後動作：c"
+  assert_contains "$ERR" "[FAIL] 安裝後動作：b"
+  assert_contains "$ERR" "fail 1"
+}
+
+test_install_a_failing_post_install_in_the_middle_does_not_stop_the_rest() {
+  setup_three_defs "return 1"
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_eq "post_install:c dry=0
+post_install:a dry=0
+post_install:b dry=0" "$(post_install_calls)"
+  assert_contains "$ERR" "[FAIL] 安裝後動作：a"
+  assert_contains "$ERR" "[PASS] 安裝後動作：b"
+}
+
+test_install_post_install_that_calls_exit_is_a_fail_and_does_not_kill_the_script() {
+  setup_three_defs "exit 3"
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_eq 3 "$(post_install_calls | wc -l)" "三個都執行過"
+  assert_contains "$ERR" "[FAIL] 安裝後動作：a"
+  assert_contains "$ERR" "總計：pass"
+}
+
+test_install_runs_no_post_install_when_apt_install_fails() {
+  setup_three_defs "return 0"
+  FAKE_APT_INSTALL_RC=100 offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_eq "" "$(post_install_calls)"
+  assert_not_contains "$(cat "$CALLS")" "systemctl"
+}
+
+test_install_runs_post_install_even_when_apt_has_nothing_to_install() {
+  setup_three_defs "return 0"
+  FAKE_APT_NOCHANGE=1 offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_eq "post_install:c dry=0
+post_install:a dry=0
+post_install:b dry=0" "$(post_install_calls)"
+  assert_eq "" "$(real_installs)"
+}
+
+test_install_with_nothing_to_install_still_fails_when_a_post_install_fails() {
+  setup_three_defs "return 0" "return 1"
+  FAKE_APT_NOCHANGE=1 offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_eq 3 "$(post_install_calls | wc -l)"
+  assert_contains "$ERR" "[FAIL] 安裝後動作：b"
+}
+
+test_install_without_the_set_list_warns_and_runs_post_install_in_package_name_order() {
+  setup_three_defs "return 0"
+  make_verified_bundle "$T/other-offline-noble-amd64.tar.gz" jq pc pa pb
+  offline_pkg install --tar "$T/other-offline-noble-amd64.tar.gz" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$ERR" "[WARN] 找不到套件組清單 sets/other.list"
+  assert_eq "post_install:a dry=0
+post_install:b dry=0
+post_install:c dry=0" "$(post_install_calls)"
+}
+
+test_install_skips_definitions_whose_packages_are_not_in_the_bundle() {
+  make_stubs noble
+  setup_repo
+  fake_def a pa
+  fake_def b pb
+  printf 'jq\npa\npb\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" jq pa
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_eq "post_install:a dry=0" "$(post_install_calls)"
+}
+
+test_install_dry_run_calls_post_install_with_dry_and_touches_no_service() {
+  make_stubs noble
+  setup_repo
+  fake_def a pa
+  printf 'pa\ndocker-ce\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" pa docker-ce
+  offline_pkg install --tar "$T/$IBUNDLE" --dry-run
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_eq "post_install:a dry=1" "$(post_install_calls)"
+  assert_not_contains "$(cat "$CALLS")" "systemctl"
+  assert_eq "" "$(grep '^sudo ' "$CALLS" | grep -v '^sudo true$' || true)" "只有提權探測（sudo -n true），沒有任何以 sudo 執行的指令"
+  assert_contains "$OUT" "systemctl enable --now docker"
+}
+
+test_install_warns_when_a_dependency_of_the_service_is_upgraded_even_if_the_list_does_not_name_it() {
+  make_stubs noble
+  setup_repo
+  printf 'jq\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" jq containerd.io
+  FAKE_APT_UPGRADE=containerd.io offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$ERR" "警告：docker 服務會重啟"
+  assert_not_contains "$(cat "$CALLS")" "systemctl" "清單沒點到 docker 的套件，不執行它的 post_install"
+}
+
 test_install_without_tar_and_terminal_exits_2() {
   make_stubs noble
   setup_repo

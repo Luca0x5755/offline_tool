@@ -18,6 +18,7 @@
 #/
 #/ install：在【離線主機】執行，先驗證離線包的 SHA256SUMS，再以 apt 從暫存的本地來源安裝（不改 /etc/apt），確認前列出將新裝與將升級的套件。
 #/ 已是相同或較新版本的套件不重裝、不降版；離線主機要有 apt-ftparchive（apt-utils）。
+#/ 將升級的套件屬於會中斷服務的定義檔（例：docker）時，確認前多印一行警告；安裝後依套件組清單（sets/<名稱>.list）的順序執行各定義檔的安裝後動作，找不到清單時依套件名的字母序並 [WARN]。
 #/   --tar 路徑   離線包路徑，檔名的版本代號與架構須與本機相同；沒有終端機時必填
 #/   -y           不再確認；沒有終端機時必填
 #/   --dry-run    只印將執行的指令，不確認、不安裝
@@ -246,33 +247,45 @@ read_set() {
   ((${#SET_PKGS[@]})) || die_with 2 "套件組 $1 沒有任何套件：$file" "每行寫一個套件名"
 }
 
+# read_definition 檔案：在【子 shell】裡 source 定義檔，把約定的宣告讀進 DEF_*（DEF_PKGS 是陣列）。
+# 入口腳本與容器都不直接執行定義檔裡的東西，只拿值（ADR 0002、0004）。source 失敗就用 die 說是哪個檔案。
+DEF_URL="" DEF_KEY_URL="" DEF_KEY_FPR="" DEF_COMPONENT="" DEF_INTERRUPTS="" DEF_SERVICE="" DEF_NOTE=""
+DEF_PKGS=()
+read_definition() {
+  local vals=()
+  mapfile -t vals < <(
+    # shellcheck disable=SC1090 # 定義檔是動態路徑
+    . "$1" || exit 1
+    printf '%s\n' "${PKG_REPO_URL:-}" "${PKG_REPO_KEY_URL:-}" "${PKG_REPO_KEY_FPR:-}" "${PKG_REPO_COMPONENT:-}" \
+      "${INTERRUPTS_SERVICE:-}" "${PKG_SERVICE_NAME:-}" "${PKG_INTERRUPT_NOTE:-}" \
+      ${PKG_PACKAGES[@]+"${PKG_PACKAGES[@]}"}
+  )
+  # 子 shell 的結束碼進不了 mapfile；source 失敗時 vals 是空的，在這裡擋下，免得後面變成 unbound variable。
+  ((${#vals[@]} >= 7)) ||
+    die "無法讀取套件定義檔：${1#"$REPO_DIR"/}" "定義檔只能有變數宣告與 post_install，source 時不可失敗"
+  DEF_URL=${vals[0]} DEF_KEY_URL=${vals[1]} DEF_KEY_FPR=${vals[2]} DEF_COMPONENT=${vals[3]}
+  DEF_INTERRUPTS=${vals[4]} DEF_SERVICE=${vals[5]} DEF_NOTE=${vals[6]}
+  DEF_PKGS=("${vals[@]:7}")
+}
+
 # load_repo_args：清單點到套件定義檔（packages/*.sh）所屬的套件時，把該定義檔的上游來源整理成 REPO_ARGS
-# （每個定義檔一組 `--repo` 與「網址|金鑰網址|指紋|apt元件」）。定義檔在【子 shell】裡 source 讀值，
-# 容器只拿到這四個值，不拿到定義檔（ADR 0002、0004）。
+# （每個定義檔一組 `--repo` 與「網址|金鑰網址|指紋|apt元件」）。容器只拿到這四個值，不拿到定義檔。
 REPO_ARGS=()
 load_repo_args() {
-  local def pkg hit v seen=" " vals=()
+  local def pkg hit v seen=" "
   REPO_ARGS=()
   for def in "$REPO_DIR"/packages/*.sh; do
     [[ -f "$def" ]] || continue
-    mapfile -t vals < <(
-      # shellcheck disable=SC1090 # 定義檔是動態路徑
-      . "$def" || exit 1
-      printf '%s\n' "${PKG_REPO_URL:-}" "${PKG_REPO_KEY_URL:-}" "${PKG_REPO_KEY_FPR:-}" "${PKG_REPO_COMPONENT:-}" \
-        ${PKG_PACKAGES[@]+"${PKG_PACKAGES[@]}"}
-    )
-    # 子 shell 的結束碼進不了 mapfile；source 失敗時 vals 是空的，在這裡擋下，免得後面變成 unbound variable。
-    ((${#vals[@]} >= 4)) ||
-      die "無法讀取套件定義檔：${def#"$REPO_DIR"/}" "定義檔只能有變數宣告與 post_install，source 時不可失敗"
-    [[ -n "${vals[0]}" ]] || continue
+    read_definition "$def"
+    [[ -n "$DEF_URL" ]] || continue
     hit=0
     for pkg in "${SET_PKGS[@]}"; do
-      for v in "${vals[@]:4}"; do if [[ "$v" == "$pkg" ]]; then hit=1; fi; done
+      for v in ${DEF_PKGS[@]+"${DEF_PKGS[@]}"}; do if [[ "$v" == "$pkg" ]]; then hit=1; fi; done
     done
     if ((hit)) && [[ "$seen" != *" $def "* ]]; then
-      [[ -n "${vals[1]}" && -n "${vals[2]}" && -n "${vals[3]}" ]] ||
+      [[ -n "$DEF_KEY_URL" && -n "$DEF_KEY_FPR" && -n "$DEF_COMPONENT" ]] ||
         die "套件定義檔的上游來源不完整：$def" "PKG_REPO_URL、PKG_REPO_KEY_URL、PKG_REPO_KEY_FPR、PKG_REPO_COMPONENT 都要宣告"
-      REPO_ARGS+=(--repo "${vals[0]}|${vals[1]}|${vals[2]}|${vals[3]}")
+      REPO_ARGS+=(--repo "$DEF_URL|$DEF_KEY_URL|$DEF_KEY_FPR|$DEF_COMPONENT")
       seen+="$def "
     fi
   done
@@ -383,6 +396,13 @@ verify_bundle() {
     { echo "✗ 有 .deb 的 SHA256 不符，離線包可能損毀或被改過" >&2; return 1; }
 }
 
+# set_of_bundle 路徑：從離線包檔名取出套件組名稱（check_install_tar 已確認檔名合規）。
+set_of_bundle() {
+  local base=${1##*/}
+  [[ "$base" =~ ^(.+)-offline-[a-z]+-[a-z0-9]+\.tar\.gz$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 # bundle_pkg_names 目錄：把 versions.txt 的套件名讀進 BUNDLE_PKGS。
 # 用套件名而不是 .deb 檔案路徑呼叫 apt：apt 才會跳過已是相同或較新版本的套件、不降版。
 BUNDLE_PKGS=()
@@ -396,6 +416,80 @@ bundle_pkg_names() {
     BUNDLE_PKGS+=("$name")
   done <"$1/versions.txt"
   ((${#BUNDLE_PKGS[@]})) || { echo "✗ versions.txt 沒有任何套件" >&2; return 1; }
+}
+
+# plan_post_install 套件組名：讀入全部定義檔（DEFS_*，同一個索引是同一個定義檔），並決定要執行哪些定義檔的 post_install、
+# 以什麼順序（PLAN_ORDER，放 DEFS_* 的索引）。
+# 順序 = 套件組清單（sets/<名稱>.list，整個 repo 都帶到離線主機，ADR 0001）裡，該定義檔的任一套件第一次出現的位置；
+# 只算也在離線包 versions.txt 裡的套件，同一個定義檔只執行一次。
+# 找不到清單（離線包不含 set.list，ADR 0002）就退回 versions.txt 的套件名、照字母序，並 [WARN] 說明。
+DEFS_FILE=()
+DEFS_INTERRUPTS=()
+DEFS_SERVICE=()
+DEFS_NOTE=()
+DEFS_PKGS=()
+PLAN_ORDER=()
+plan_post_install() {
+  local set=$1 ordered=() p b def i used=" "
+  DEFS_FILE=() DEFS_INTERRUPTS=() DEFS_SERVICE=() DEFS_NOTE=() DEFS_PKGS=() PLAN_ORDER=()
+  if [[ "$set" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f "$REPO_DIR/sets/$set.list" ]]; then
+    read_set "$set"
+    for p in "${SET_PKGS[@]}"; do
+      for b in "${BUNDLE_PKGS[@]}"; do if [[ "$b" == "$p" ]]; then ordered+=("$p"); fi; done
+    done
+  else
+    warn "找不到套件組清單 sets/$set.list，安裝後動作依套件名的字母序執行"
+    mapfile -t ordered < <(printf '%s\n' "${BUNDLE_PKGS[@]}" | LC_ALL=C sort)
+  fi
+  for def in "$REPO_DIR"/packages/*.sh; do
+    [[ -f "$def" ]] || continue
+    read_definition "$def"
+    DEFS_FILE+=("$def"); DEFS_INTERRUPTS+=("$DEF_INTERRUPTS"); DEFS_SERVICE+=("$DEF_SERVICE")
+    DEFS_NOTE+=("$DEF_NOTE"); DEFS_PKGS+=("${DEF_PKGS[*]:-}")
+  done
+  for p in ${ordered[@]+"${ordered[@]}"}; do
+    for i in ${DEFS_FILE[@]+"${!DEFS_FILE[@]}"}; do
+      [[ "$used" != *" $i "* && " ${DEFS_PKGS[i]} " == *" $p "* ]] || continue
+      used+="$i "
+      PLAN_ORDER+=("$i")
+    done
+  done
+}
+
+# warn_service_interruptions 「套件名 目前版本」...：將升級的套件屬於宣告 INTERRUPTS_SERVICE 的定義檔時，每個定義檔多印一行警告。
+# 看全部定義檔，不限於套件組點名的套件：相依套件被升級一樣會讓服務重啟。
+# 只看 apt 模擬算出的「將升級」清單，不另外比對版本；新裝的套件沒有執行中的服務可中斷，不警告。
+warn_service_interruptions() {
+  local i entry hit
+  for i in ${DEFS_FILE[@]+"${!DEFS_FILE[@]}"}; do
+    [[ "${DEFS_INTERRUPTS[i]}" == 1 ]] || continue
+    hit=()
+    for entry in "$@"; do
+      if [[ " ${DEFS_PKGS[i]} " == *" ${entry% *} "* ]]; then hit+=("${entry% *}"); fi
+    done
+    if ((${#hit[@]})); then
+      printf '警告：%s 服務會重啟，%s（將升級：%s）\n' "${DEFS_SERVICE[i]:-相關}" "${DEFS_NOTE[i]:-執行中的工作會中斷}" "${hit[*]}"
+    fi
+  done
+}
+
+# run_post_installs DRY：依 PLAN_ORDER 的順序執行各定義檔的 post_install。
+# 每個定義檔在子 shell 裡 source 後呼叫：定義檔裡的 exit 殺不掉入口腳本，也不會汙染入口腳本的函式與變數；
+# 以回傳值計 pass／fail，任一失敗其餘仍執行（失敗由呼叫端的 finish 以結束碼 1 收尾）。
+# 子 shell 在 if 條件裡，errexit 失效，所以定義檔的 post_install 要自己用 && 串接多個指令。
+run_post_installs() {
+  local dry=$1 i name
+  ((${#PLAN_ORDER[@]})) || return 0
+  step "執行安裝後動作"
+  for i in "${PLAN_ORDER[@]}"; do
+    name=${DEFS_FILE[i]##*/}
+    # shellcheck disable=SC1090 # 定義檔是動態路徑
+    if ( . "${DEFS_FILE[i]}" && post_install "$dry" ); then
+      pass "安裝後動作：${name%.sh}"
+    else
+      fail "安裝後動作：${name%.sh}"
+    fi
+  done
 }
 
 cmd_install() {
@@ -429,6 +523,7 @@ cmd_install() {
   unpack_offline_tar "$tar" "$WORK_DIR" || die "離線包無法安全解開：$tar" "重新複製離線包，或在【有網路的電腦】重跑 build"
   verify_bundle "$WORK_DIR" || die "離線包驗證失敗，沒有呼叫 apt" "重新複製離線包，或在【有網路的電腦】重跑 build"
   bundle_pkg_names "$WORK_DIR" || die "離線包的 versions.txt 無法使用，沒有呼叫 apt"
+  plan_post_install "$(set_of_bundle "$tar")"
   pass "離線包通過 SHA256SUMS 驗證（${#BUNDLE_PKGS[@]} 個套件）"
 
   step "建立暫存的本地 apt 來源"
@@ -458,6 +553,7 @@ cmd_install() {
     done <<<"$sim"
     if ((${#new[@]} + ${#upg[@]} == 0)); then
       skip "本機已有相同或較新的版本，沒有需要安裝或升級的套件"
+      run_post_installs "$dry"
       finish
     fi
     if ((${#new[@]})); then printf '將新裝：\n'; printf '  %s\n' "${new[@]}"; fi >&2
@@ -465,6 +561,7 @@ cmd_install() {
       printf '將升級（括號內是目前版本）：\n'
       for line in "${upg[@]}"; do printf '  %s (%s)\n' "${line% *}" "${line#* }"; done
     fi >&2
+    warn_service_interruptions ${upg[@]+"${upg[@]}"} >&2
     confirm_change "以上套件會以 apt 裝進本機；比系統現有版本新的相依套件會一併升級，已是相同或較新版本的不會降版。安裝？" ||
       die "已取消" "沒有安裝任何套件"
   else
@@ -475,6 +572,7 @@ cmd_install() {
   as_root "$dry" apt-get "${apt_opts[@]}" install -y --no-install-recommends "${BUNDLE_PKGS[@]}" || rc=$?
   if ((rc)); then fail "apt-get install（結束碼 $rc）"; finish; fi
   pass "apt-get install"
+  run_post_installs "$dry"
   finish
 }
 

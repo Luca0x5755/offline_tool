@@ -5,6 +5,7 @@
 # 執行：bash tests/test-packages.sh（Linux／WSL）
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/assert.sh"
+. "$TESTS_DIR/stubs.sh"
 
 test_docker_definition_refuses_to_run_directly_and_points_to_the_entry_script() {
   local err rc=0
@@ -40,11 +41,14 @@ test_sourcing_docker_definition_prints_nothing() {
 
 test_sourcing_docker_definition_defines_only_the_contract() {
   sourced_additions "$REPO/packages/docker.sh" || _t_fail "source 失敗"
-  assert_eq "PKG_PACKAGES
+  assert_eq "INTERRUPTS_SERVICE
+PKG_INTERRUPT_NOTE
+PKG_PACKAGES
 PKG_REPO_COMPONENT
 PKG_REPO_KEY_FPR
 PKG_REPO_KEY_URL
-PKG_REPO_URL" "$ADDED_VARS" "新增的變數"
+PKG_REPO_URL
+PKG_SERVICE_NAME" "$ADDED_VARS" "新增的變數"
   assert_eq "post_install" "$ADDED_FUNCS" "新增的函式"
 }
 
@@ -62,10 +66,58 @@ docker-buildx-plugin
 docker-compose-plugin" "$got"
 }
 
-test_docker_post_install_is_a_stub_that_succeeds_without_side_effects() {
+# 載入入口腳本（測試接縫）與定義檔，在同一個 shell 呼叫 post_install；印出回傳值與「還活著」。
+# 要在 make_stubs 之後呼叫：PATH 前面只有假的 systemctl、sudo，碰不到真系統。
+post_install_in_entry_shell() { # post_install_in_entry_shell 參數... 例：0 0（呼叫兩次，第一次 dry=0）
+  OFFLINE_PKG_LIB=1 bash -c '
+    . "$1/offline-pkg.sh"; . "$1/packages/docker.sh"; shift
+    for dry in "$@"; do if post_install "$dry"; then echo rc=0; else echo "rc=$?"; fi; done
+    echo alive' _ "$REPO" "$@" 2>&1 </dev/null
+}
+
+test_docker_post_install_enables_and_starts_the_docker_service() {
+  make_stubs noble
+  [[ "$(command -v systemctl)" == "$T/bin/systemctl" ]] || _t_fail "測試碰得到真的 systemctl"
+  post_install_in_entry_shell 0 >/dev/null
+  assert_contains "$(cat "$CALLS")" "systemctl enable --now docker"
+}
+
+test_docker_post_install_rerun_gives_the_same_result() {
+  make_stubs noble
   local out
-  out=$(bash -c '. "$1"; post_install 1; echo "rc=$?"' _ "$REPO/packages/docker.sh" 2>&1)
-  assert_eq "rc=0" "$out"
+  out=$(post_install_in_entry_shell 0 0)
+  assert_contains "$out" "rc=0
+" "第一次"
+  assert_eq "rc=0
+rc=0
+alive" "$(grep -v '^+ ' <<<"$out")" "兩次都成功"
+  assert_eq 2 "$(grep -c '^systemctl enable --now docker$' "$CALLS")" "兩次都送出同一個指令"
+}
+
+test_docker_post_install_reports_failure_by_return_value_without_exiting() {
+  make_stubs noble
+  local out
+  out=$(FAKE_SYSTEMCTL_RC=1 post_install_in_entry_shell 0)
+  assert_contains "$out" "rc=1"
+  assert_contains "$out" "alive" "失敗不能 exit 掉呼叫它的 shell"
+}
+
+test_docker_post_install_dry_run_only_prints_the_command() {
+  make_stubs noble
+  local out
+  out=$(post_install_in_entry_shell 1)
+  assert_contains "$out" "systemctl enable --now docker"
+  assert_contains "$out" "rc=0"
+  assert_not_contains "$(cat "$CALLS")" "systemctl"
+  assert_not_contains "$(cat "$CALLS")" "sudo"
+}
+
+test_docker_definition_declares_that_upgrading_it_interrupts_the_docker_service() {
+  local got
+  got=$(bash -c '. "$1"; printf "%s\n" "$INTERRUPTS_SERVICE" "$PKG_SERVICE_NAME" "$PKG_INTERRUPT_NOTE"' _ "$REPO/packages/docker.sh")
+  assert_eq "1
+docker
+執行中的容器會停止" "$got"
 }
 
 run_tests
