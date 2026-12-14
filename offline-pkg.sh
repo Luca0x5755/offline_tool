@@ -16,7 +16,11 @@
 #/   --release 代號   離線主機的 Ubuntu 版本代號，支援：jammy、noble
 #/   --dry-run        只印將執行的指令，不下載、不寫檔
 #/
-#/ install：尚未實作。
+#/ install：在【離線主機】執行，先驗證離線包的 SHA256SUMS，再以 apt 從暫存的本地來源安裝（不改 /etc/apt），確認前列出將新裝與將升級的套件。
+#/ 已是相同或較新版本的套件不重裝、不降版；離線主機要有 apt-ftparchive（apt-utils）。
+#/   --tar 路徑   離線包路徑，檔名的版本代號與架構須與本機相同；沒有終端機時必填
+#/   -y           不再確認；沒有終端機時必填
+#/   --dry-run    只印將執行的指令，不確認、不安裝
 #/
 #/ 選項：
 #/   -h, --help   顯示這份說明
@@ -172,7 +176,7 @@ run() {
 
 # as_root DRY 指令...：只有這一行以 root 執行，其餘留在操作者身分，寫出的檔案歸操作者。用法同 run。
 # 已是 root 就不加 sudo；沒有終端機加 -n，不卡在密碼提示（憑證已由 require_elevation 先取得）。
-# build 不提權、不會呼叫它；留著給 install 使用。
+# build 不提權、不會呼叫它；install 的真正安裝走它。
 as_root() {
   local dry=$1
   shift
@@ -302,8 +306,133 @@ cmd_build() {
   finish
 }
 
+# make_index 目錄：在目錄內以 apt-ftparchive 產生 Packages 索引（來源行的 ./ 就是這個目錄）。
+make_index() { (cd "$1" && apt-ftparchive packages . >Packages); }
+
+# check_install_tar 路徑：離線包要存在，且檔名的版本代號與架構要和本機（LOCAL_RELEASE）相同；不合格時 stdout 印理由。
+# 離線包不記自己的版本代號，install 只能靠檔名比對（所以不能改檔名）。
+check_install_tar() {
+  local got name base=${1##*/}
+  [[ "$1" != -* && "$1" != *$'\n'* ]] || { echo "路徑不能以 - 開頭，也不能含換行"; return 1; }
+  [[ -f "$1" ]] || { echo "找不到離線包：$1"; return 1; }
+  if [[ ! "$base" =~ ^(.+)-offline-[a-z]+-[a-z0-9]+\.tar\.gz$ ]]; then
+    echo "檔名須是 <套件組>-offline-<版本代號>-<架構>.tar.gz（install 靠檔名比對版本，請改回原檔名）"
+    return 1
+  fi
+  name=${BASH_REMATCH[1]}
+  got=$(bundle_release "$name" "$1") || return 1
+  [[ "$got" == "$LOCAL_RELEASE" ]] && return 0
+  echo "離線包是 $got 的，本機是 $LOCAL_RELEASE；請在【有網路的電腦】以 --release ${LOCAL_RELEASE%%-*} 重跑 build"
+  return 1
+}
+
+# verify_bundle 目錄：依 SHA256SUMS 驗證解開的離線包。versions.txt 與 SHA256SUMS 都要在，
+# SHA256SUMS 列的檔案要和目錄裡的 .deb 一一對應（缺漏或多出的 .deb 都拒絕），雜湊要全部相符。失敗回非 0、原因走 stderr。
+verify_bundle() {
+  local dir=$1 listed present
+  [[ -f "$dir/versions.txt" && -f "$dir/SHA256SUMS" ]] ||
+    { echo "✗ 離線包缺少 versions.txt 或 SHA256SUMS，無法驗證" >&2; return 1; }
+  listed=$(sed -n 's/^[0-9a-f]\{64\} [ *]//p' "$dir/SHA256SUMS" | LC_ALL=C sort)
+  present=$(cd "$dir" && for f in *.deb; do [[ -e "$f" ]] && printf '%s\n' "$f"; done | LC_ALL=C sort)
+  [[ -n "$listed" && "$listed" == "$present" ]] ||
+    { echo "✗ SHA256SUMS 與離線包內的 .deb 不一致（缺漏或多出檔案）" >&2; return 1; }
+  (cd "$dir" && sha256sum -c --quiet SHA256SUMS >/dev/null) ||
+    { echo "✗ 有 .deb 的 SHA256 不符，離線包可能損毀或被改過" >&2; return 1; }
+}
+
+# bundle_pkg_names 目錄：把 versions.txt 的套件名讀進 BUNDLE_PKGS。
+# 用套件名而不是 .deb 檔案路徑呼叫 apt：apt 才會跳過已是相同或較新版本的套件、不降版。
+BUNDLE_PKGS=()
+bundle_pkg_names() {
+  local name ver
+  BUNDLE_PKGS=()
+  while read -r name ver; do
+    [[ -n "$name" ]] || continue
+    [[ "$name" =~ ^[a-z0-9][a-z0-9.+-]*$ && -n "$ver" ]] ||
+      { echo "✗ versions.txt 格式不對：$name $ver" >&2; return 1; }
+    BUNDLE_PKGS+=("$name")
+  done <"$1/versions.txt"
+  ((${#BUNDLE_PKGS[@]})) || { echo "✗ versions.txt 沒有任何套件" >&2; return 1; }
+}
+
 cmd_install() {
-  die "install 尚未實作" "目前只有 build；離線主機的安裝流程之後加入"
+  # --help 不受提權擋：先於 require_elevation 處理（其餘參數仍在提權之後解析）。
+  local a
+  for a in "$@"; do if [[ "$a" == -h || "$a" == --help ]]; then usage; return 0; fi; done
+  require_elevation
+  local dry=0 tar="" rc=0 apt_opts=() sim new=() upg=() line
+  while (($#)); do
+    case "$1" in
+      --dry-run) dry=1 ;;
+      -y) YES=1 ;;
+      --tar)
+        shift
+        [[ $# -gt 0 ]] || usage_error "--tar 缺少值" "例：--tar dist/web-offline-noble-amd64.tar.gz"
+        tar=$1 ;;
+      *) usage_error "install 未知的參數：$1" "可用的選項：--tar、-y、--dry-run" ;;
+    esac
+    shift
+  done
+  LOCAL_RELEASE=$(offline_release) || die "無法判斷本機的 Ubuntu 版本" "install 須在 Ubuntu（有 dpkg）上執行"
+
+  step "檢查並解開離線包"
+  ask_value --flag --tar --value "$tar" --check check_install_tar \
+    "要安裝哪個離線包？須是在 $LOCAL_RELEASE 上打包的："
+  tar=$ASK_VALUE
+  # 索引要靠 apt-ftparchive（apt-utils，Ubuntu server 預設已裝）。ADR 0003 否決了把索引放進離線包，所以缺了就停在這裡。
+  command -v apt-ftparchive >/dev/null 2>&1 ||
+    die "找不到 apt-ftparchive" "先安裝 apt-utils（離線主機上的 .deb 要自備），再重跑"
+  make_work_dir offline-pkg-install
+  unpack_offline_tar "$tar" "$WORK_DIR" || die "離線包無法安全解開：$tar" "重新複製離線包，或在【有網路的電腦】重跑 build"
+  verify_bundle "$WORK_DIR" || die "離線包驗證失敗，沒有呼叫 apt" "重新複製離線包，或在【有網路的電腦】重跑 build"
+  bundle_pkg_names "$WORK_DIR" || die "離線包的 versions.txt 無法使用，沒有呼叫 apt"
+  pass "離線包通過 SHA256SUMS 驗證（${#BUNDLE_PKGS[@]} 個套件）"
+
+  step "建立暫存的本地 apt 來源"
+  # 來源與清單快取全放在暫存目錄，不寫 /etc/apt；目錄要讓 apt 的 _apt 使用者讀得到，否則 apt 會警告 sandbox 無法存取。
+  mkdir -p "$WORK_DIR/.apt/lists/partial"
+  chmod -R a+rX "$WORK_DIR"
+  printf 'deb [trusted=yes] file:%s ./\n' "$WORK_DIR" >"$WORK_DIR/.apt/sources.list"
+  apt_opts=(-o "Dir::Etc::sourcelist=$WORK_DIR/.apt/sources.list" -o "Dir::Etc::sourceparts=-"
+    -o "APT::Get::List-Cleanup=0" -o "Dir::State::Lists=$WORK_DIR/.apt/lists"
+    -o "Dir::Cache::pkgcache=" -o "Dir::Cache::srcpkgcache=")
+  printf '+ (cd %s && apt-ftparchive packages . >Packages)\n' "$WORK_DIR"
+  if { ((dry)) || make_index "$WORK_DIR"; } && run "$dry" apt-get "${apt_opts[@]}" update; then
+    pass "暫存來源：$WORK_DIR"
+  else
+    fail "建立暫存來源"
+    finish
+  fi
+
+  step "預覽將安裝的套件"
+  printf '+ apt-get %s -s install --no-install-recommends %s\n' "${apt_opts[*]}" "${BUNDLE_PKGS[*]}"
+  if ((!dry)); then
+    sim=$(apt-get "${apt_opts[@]}" -s install --no-install-recommends "${BUNDLE_PKGS[@]}") ||
+      { fail "apt 模擬安裝失敗（apt-get -s install）"; finish; }
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^Inst\ ([^\ ]+)\ \[([^]]+)\] ]]; then upg+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]}")
+      elif [[ "$line" =~ ^Inst\ ([^\ ]+) ]]; then new+=("${BASH_REMATCH[1]}"); fi
+    done <<<"$sim"
+    if ((${#new[@]} + ${#upg[@]} == 0)); then
+      skip "本機已有相同或較新的版本，沒有需要安裝或升級的套件"
+      finish
+    fi
+    if ((${#new[@]})); then printf '將新裝：\n'; printf '  %s\n' "${new[@]}"; fi >&2
+    if ((${#upg[@]})); then
+      printf '將升級（括號內是目前版本）：\n'
+      for line in "${upg[@]}"; do printf '  %s (%s)\n' "${line% *}" "${line#* }"; done
+    fi >&2
+    confirm_change "以上套件會以 apt 裝進本機；比系統現有版本新的相依套件會一併升級，已是相同或較新版本的不會降版。安裝？" ||
+      die "已取消" "沒有安裝任何套件"
+  else
+    skip "--dry-run 不模擬、不確認"
+  fi
+
+  step "安裝套件"
+  as_root "$dry" apt-get "${apt_opts[@]}" install -y --no-install-recommends "${BUNDLE_PKGS[@]}" || rc=$?
+  if ((rc)); then fail "apt-get install（結束碼 $rc）"; finish; fi
+  pass "apt-get install"
+  finish
 }
 
 main() {

@@ -244,12 +244,260 @@ test_build_works_from_repo_path_with_space_and_cjk() {
   assert_file "$REPO_COPY/dist/$BUNDLE"
 }
 
-test_install_is_not_implemented_yet() {
+IBUNDLE=web-offline-noble-amd64.tar.gz
+
+# 假 apt-get 的真正安裝呼叫：有 install、沒有 -s。
+real_installs() { grep '^apt-get ' "$CALLS" | grep ' install ' | grep -v ' -s ' || true; }
+
+test_install_installs_package_names_from_versions_via_apt() {
   make_stubs noble
   setup_repo
-  offline_pkg install
+  make_verified_bundle "$T/$IBUNDLE" a b
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$(real_installs)" " install "
+  assert_contains "$(real_installs)" " a b"
+  assert_not_contains "$(cat "$CALLS")" ".deb "
+  assert_not_contains "$(cat "$CALLS")" "dpkg -i"
+}
+
+
+# 驗證失敗、解包失敗、版本不符：都不能走到 apt。
+assert_apt_untouched() {
+  assert_not_contains "$(cat "$CALLS")" "apt-get"
+  assert_not_contains "$(cat "$CALLS")" "apt-ftparchive"
+}
+
+test_install_rejects_tampered_deb_without_calling_apt() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/orig.tar.gz" a b
+  mkdir "$T/x" && tar xzf "$T/orig.tar.gz" -C "$T/x"
+  printf 'evil\n' >"$T/x/a_1.0_amd64.deb"
+  (cd "$T/x" && tar czf "$T/$IBUNDLE" -- *.deb versions.txt SHA256SUMS)
+  offline_pkg install --tar "$T/$IBUNDLE" -y
   assert_eq 1 "$RC"
-  assert_contains "$ERR" "尚未實作"
+  assert_contains "$ERR" "SHA256 不符"
+  assert_contains "$ERR" "✗"
+  assert_apt_untouched
+}
+
+test_install_rejects_bundle_missing_a_listed_deb_without_calling_apt() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/orig.tar.gz" a b
+  mkdir "$T/x" && tar xzf "$T/orig.tar.gz" -C "$T/x"
+  rm "$T/x/b_1.0_amd64.deb"
+  (cd "$T/x" && tar czf "$T/$IBUNDLE" -- *.deb versions.txt SHA256SUMS)
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "不一致"
+  assert_apt_untouched
+}
+
+test_install_rejects_bundle_without_sha256sums() {
+  make_stubs noble
+  setup_repo
+  make_bundle "$T/$IBUNDLE" a_1.0_amd64.deb versions.txt
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "SHA256SUMS"
+  assert_apt_untouched
+}
+
+test_install_rejects_unsafe_tar_entries_without_calling_apt() {
+  make_stubs noble
+  setup_repo
+  mkdir -p "$T/s/sub" && : >"$T/s/sub/a_1.0_amd64.deb"
+  tar czf "$T/$IBUNDLE" -C "$T/s" sub
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "安全解開"
+  assert_apt_untouched
+  rm -rf "$T/s" && mkdir "$T/s" && : >"$T/s/a_1.0_amd64.deb" && ln -s /etc/passwd "$T/s/versions.txt"
+  (cd "$T/s" && tar czf "$T/$IBUNDLE" -- *.deb versions.txt)
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC" "symlink"
+  assert_apt_untouched
+  rm -rf "$T/s" && mkdir "$T/s" && : >"$T/s/a_1.0_amd64.deb" && : >"$T/s/evil.sh"
+  (cd "$T/s" && tar czf "$T/$IBUNDLE" -- *.deb evil.sh)
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC" "其他檔名"
+  assert_apt_untouched
+}
+
+test_install_rejects_bundle_of_another_release() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/web-offline-jammy-amd64.tar.gz" a
+  offline_pkg install --tar "$T/web-offline-jammy-amd64.tar.gz" -y
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "jammy-amd64"
+  assert_contains "$ERR" "noble-amd64"
+  assert_apt_untouched
+}
+
+test_install_rejects_bundle_of_another_architecture() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a
+  FAKE_DPKG_ARCH=arm64 offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "noble-amd64"
+  assert_apt_untouched
+}
+
+test_install_rejects_bundle_with_unparseable_name() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/web.tar.gz" a
+  offline_pkg install --tar "$T/web.tar.gz" -y
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "-offline-"
+  assert_apt_untouched
+}
+
+test_install_reads_only_a_temporary_local_source_and_never_touches_etc_apt() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a b
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  local seen dir
+  seen=$(cat "$CALLS.seen")
+  assert_contains "$seen" "sourcelist: deb [trusted=yes] file:"
+  assert_contains "$seen" " ./"
+  dir=$(sed -n 's/^sourcelist: deb \[trusted=yes\] file:\(.*\) \.\/$/\1/p' "$CALLS.seen" | head -n1)
+  assert_contains "$seen" "packages: present" "update／install 時索引已產生"
+  assert_contains "$(grep '^mode:' "$CALLS.seen" | head -n1)" "5" "暫存目錄要讓 _apt 讀得到（其他人可讀可進入）"
+  assert_no_file "$dir"
+  local calls; calls=$(cat "$CALLS")
+  assert_contains "$calls" "Dir::Etc::sourcelist=$dir/"
+  assert_contains "$calls" "Dir::Etc::sourceparts=-"
+  assert_contains "$calls" "APT::Get::List-Cleanup=0"
+  assert_contains "$calls" "Dir::State::Lists=$dir/"
+  assert_not_contains "$calls" "/etc/apt"
+  # 每一個 apt-get 呼叫（update、模擬、安裝）都帶全套覆寫
+  local n_apt n_ovr
+  n_apt=$(grep -c '^apt-get ' "$CALLS")
+  n_ovr=$(grep '^apt-get ' "$CALLS" | grep -c 'Dir::Etc::sourceparts=-')
+  assert_eq "$n_apt" "$n_ovr" "有 apt-get 呼叫沒帶來源覆寫"
+}
+
+test_install_builds_the_index_with_apt_ftparchive_packages_in_the_temp_dir() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a b
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  local line dir
+  line=$(grep '^apt-ftparchive ' "$CALLS")
+  dir=$(sed -n 's/^sourcelist: deb \[trusted=yes\] file:\(.*\) \.\/$/\1/p' "$CALLS.seen" | head -n1)
+  assert_eq "apt-ftparchive packages . (cwd=$dir)" "$line"
+}
+
+test_install_fails_with_apt_utils_hint_when_apt_ftparchive_is_missing() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a
+  SCRIPT_PATH=$(make_safe_path apt-ftparchive)
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "apt-ftparchive"
+  assert_contains "$ERR" "apt-utils"
+  assert_apt_untouched
+}
+
+test_install_lists_new_and_upgraded_packages_before_installing() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a b
+  FAKE_APT_UPGRADE=b offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$ERR" "將新裝：
+  a
+"
+  assert_contains "$ERR" "將升級（括號內是目前版本）：
+  b (0.9)"
+  local sim_line inst_line
+  sim_line=$(grep -n ' -s install ' "$CALLS" | head -n1 | cut -d: -f1)
+  inst_line=$(grep -n '^apt-get .* install -y' "$CALLS" | head -n1 | cut -d: -f1)
+  [[ -n "$sim_line" && -n "$inst_line" && "$sim_line" -lt "$inst_line" ]] || _t_fail "模擬要先於實際安裝"
+}
+
+test_install_skips_install_when_nothing_would_change() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a b
+  FAKE_APT_NOCHANGE=1 offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$ERR" "沒有需要安裝或升級"
+  assert_eq "" "$(real_installs)"
+}
+
+test_install_fails_when_apt_install_fails() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a
+  FAKE_APT_INSTALL_RC=100 offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "[FAIL]"
+}
+
+test_install_without_tar_and_terminal_exits_2() {
+  make_stubs noble
+  setup_repo
+  offline_pkg install -y
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "--tar"
+  assert_apt_untouched
+}
+
+test_install_without_yes_and_terminal_exits_2_and_installs_nothing() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a
+  offline_pkg install --tar "$T/$IBUNDLE"
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "-y"
+  assert_eq "" "$(real_installs)"
+}
+
+test_install_dry_run_prints_commands_without_confirming_or_installing() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a b
+  offline_pkg install --tar "$T/$IBUNDLE" --dry-run
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_contains "$OUT" "apt-ftparchive packages ."
+  assert_contains "$OUT" "+ sudo -n apt-get -o Dir::Etc::sourcelist="
+  assert_contains "$OUT" " install -y --no-install-recommends a b"
+  assert_apt_untouched
+}
+
+test_install_dry_run_still_requires_elevation_first() {
+  make_stubs noble
+  setup_repo
+  make_verified_bundle "$T/$IBUNDLE" a
+  FAKE_SUDO_DENY=1 offline_pkg install --tar "$T/$IBUNDLE" --dry-run
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "需要提權"
+  assert_apt_untouched
+}
+
+test_install_help_is_not_blocked_by_elevation() {
+  make_stubs noble
+  setup_repo
+  FAKE_SUDO_DENY=1 offline_pkg install --help
+  assert_eq 0 "$RC"
+  assert_contains "$OUT" "用法：offline-pkg.sh"
+}
+
+test_install_unknown_argument_exits_2() {
+  make_stubs noble
+  setup_repo
+  offline_pkg install --bogus
+  assert_eq 2 "$RC"
 }
 
 test_help_exits_0_without_terminal() {
