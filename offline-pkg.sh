@@ -365,17 +365,23 @@ cmd_build() {
 # make_index 目錄：在目錄內以 apt-ftparchive 產生 Packages 索引（來源行的 ./ 就是這個目錄）。
 make_index() { (cd "$1" && apt-ftparchive packages . >Packages); }
 
+# set_of_bundle 路徑：從離線包檔名取出套件組名稱；檔名不合規時回非 0。
+set_of_bundle() {
+  local base=${1##*/}
+  [[ "$base" =~ ^(.+)-offline-[a-z]+-[a-z0-9]+\.tar\.gz$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 # check_install_tar 路徑：離線包要存在，且檔名的版本代號與架構要和本機（LOCAL_RELEASE）相同；不合格時 stdout 印理由。
 # 離線包不記自己的版本代號，install 只能靠檔名比對（所以不能改檔名）。
 check_install_tar() {
-  local got name base=${1##*/}
+  local got name
   [[ "$1" != -* && "$1" != *$'\n'* ]] || { echo "路徑不能以 - 開頭，也不能含換行"; return 1; }
   [[ -f "$1" ]] || { echo "找不到離線包：$1"; return 1; }
-  if [[ ! "$base" =~ ^(.+)-offline-[a-z]+-[a-z0-9]+\.tar\.gz$ ]]; then
+  if ! name=$(set_of_bundle "$1"); then
     echo "檔名須是 <套件組>-offline-<版本代號>-<架構>.tar.gz（install 靠檔名比對版本，請改回原檔名）"
     return 1
   fi
-  name=${BASH_REMATCH[1]}
   got=$(bundle_release "$name" "$1") || return 1
   [[ "$got" == "$LOCAL_RELEASE" ]] && return 0
   echo "離線包是 $got 的，本機是 $LOCAL_RELEASE；請在【有網路的電腦】以 --release ${LOCAL_RELEASE%%-*} 重跑 build"
@@ -394,13 +400,6 @@ verify_bundle() {
     { echo "✗ SHA256SUMS 與離線包內的 .deb 不一致（缺漏或多出檔案）" >&2; return 1; }
   (cd "$dir" && sha256sum -c --quiet SHA256SUMS >/dev/null) ||
     { echo "✗ 有 .deb 的 SHA256 不符，離線包可能損毀或被改過" >&2; return 1; }
-}
-
-# set_of_bundle 路徑：從離線包檔名取出套件組名稱（check_install_tar 已確認檔名合規）。
-set_of_bundle() {
-  local base=${1##*/}
-  [[ "$base" =~ ^(.+)-offline-[a-z]+-[a-z0-9]+\.tar\.gz$ ]] || return 1
-  printf '%s\n' "${BASH_REMATCH[1]}"
 }
 
 # bundle_pkg_names 目錄：把 versions.txt 的套件名讀進 BUNDLE_PKGS。

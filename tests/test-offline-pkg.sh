@@ -726,6 +726,19 @@ post_install:b dry=0
 post_install:c dry=0" "$(post_install_calls)"
 }
 
+test_install_runs_a_definition_once_even_when_the_list_names_several_of_its_packages() {
+  make_stubs noble
+  setup_repo
+  fake_def a "pa pb"
+  fake_def b pc
+  printf 'pa\npc\npb\n' >"$REPO_COPY/sets/web.list"
+  make_verified_bundle "$T/$IBUNDLE" pa pb pc
+  offline_pkg install --tar "$T/$IBUNDLE" -y
+  assert_eq 0 "$RC" "stderr：$ERR"
+  assert_eq "post_install:a dry=0
+post_install:b dry=0" "$(post_install_calls)"
+}
+
 test_install_skips_definitions_whose_packages_are_not_in_the_bundle() {
   make_stubs noble
   setup_repo
