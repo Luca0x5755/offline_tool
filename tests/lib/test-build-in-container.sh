@@ -116,6 +116,14 @@ test_apt_failure_exits_non_zero_without_manifests() {
   assert_no_file "$T/out/SHA256SUMS"
 }
 
+# apt 失敗時容器內已有 root 擁有的 lock、partial；不還給操作者，主機端清暫存目錄時刪不掉。
+test_hands_output_back_even_when_apt_fails() {
+  make_container_stubs
+  FAKE_APT_FAIL=1 in_container jq
+  assert_eq 1 "$RC"
+  assert_contains "$(cat "$CALLS")" "chown -R 1234:5678 $T/out"
+}
+
 test_fails_when_nothing_was_downloaded() {
   make_container_stubs
   FAKE_DEBS="" in_container jq

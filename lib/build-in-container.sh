@@ -16,6 +16,10 @@ shift || true
 [[ -n "${HOST_UID:-}" && -n "${HOST_GID:-}" ]] || DIE_CODE=2 die "缺少環境變數 HOST_UID、HOST_GID" "    要把輸出目錄還給操作者，才不會留下 root 的檔案"
 [[ -d "$out" ]] || die "輸出目錄不存在：$out"
 
+# 成功或失敗都要還給操作者：失敗時 apt 已留下 root 的 lock 與 partial，不還的話主機端刪不掉暫存目錄。
+hand_back() { chown -R "$HOST_UID:$HOST_GID" "$out"; }
+trap hand_back EXIT
+
 status_src=${BUILD_DPKG_STATUS:-/var/lib/dpkg/status}
 status_copy=${BUILD_PRISTINE_STATUS:-/tmp/pristine-status}
 
@@ -48,4 +52,3 @@ done
 printf '%s' "$versions" | LC_ALL=C sort >"$out/versions.txt"
 (cd "$out" && sha256sum -- *.deb >SHA256SUMS) || die "產生 SHA256SUMS 失敗"
 
-chown -R "$HOST_UID:$HOST_GID" "$out"
