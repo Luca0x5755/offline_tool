@@ -104,6 +104,18 @@ test_build_unknown_flag_value_exits_2_even_on_a_terminal() {
   assert_not_contains "$(cat "$CALLS")" "docker"
 }
 
+test_build_rejects_a_bad_flag_value_before_asking_for_the_other_one() {
+  make_stubs noble
+  setup_two_sets
+  as_operator $'2\n' build --release focal
+  assert_eq 2 "$RC"
+  assert_contains "$ERR" "focal"
+  assert_not_contains "$ERR" "輸入編號" "已知會被拒絕，就不要先問操作者"
+  as_operator $'2\n' build --set nope
+  assert_eq 2 "$RC"
+  assert_not_contains "$ERR" "輸入編號"
+}
+
 test_build_q_at_the_set_menu_cancels_with_a_resume_command_and_no_docker() {
   make_stubs noble
   setup_two_sets

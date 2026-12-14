@@ -12,15 +12,15 @@
 #/ build：在【有網路的電腦】執行，需要 docker（操作者在 docker 群組裡，不用 sudo）。
 #/ 在 ubuntu:<版本代號> 容器內為套件組下載全部套件與相依的 .deb，寫出
 #/ dist/<套件組>-offline-<版本代號>-<架構>.tar.gz；離線包只能裝在同版本代號與架構的離線主機上。
-#/   --set 名稱       套件組，讀 sets/<名稱>.list（每行一個套件，可寫 名稱=版本，例 docker-ce=5:27.*；空行與 # 開頭的行忽略）
-#/   --release 代號   離線主機的 Ubuntu 版本代號，支援：jammy、noble
+#/   --set 名稱       套件組，讀 sets/<名稱>.list（每行一個套件，可寫 名稱=版本，例 docker-ce=5:27.*；空行與 # 開頭的行忽略）；有終端機時可省略，改以選單挑
+#/   --release 代號   離線主機的 Ubuntu 版本代號，支援：jammy、noble；有終端機時可省略，改以選單挑
 #/   -y               不再確認覆寫已存在的離線包；輸出的離線包已存在且沒有終端機時必填
 #/   --dry-run        只印將執行的指令，不下載、不寫檔，也不問覆寫
 #/
 #/ install：在【離線主機】執行，先驗證離線包的 SHA256SUMS，再以 apt 從暫存的本地來源安裝（不改 /etc/apt），確認前列出將新裝與將升級的套件。
 #/ 已是相同或較新版本的套件不重裝、不降版；離線主機要有 apt-ftparchive（apt-utils）。
 #/ 將升級的套件屬於會中斷服務的定義檔（例：docker）時，確認前多印一行警告；安裝後依套件組清單（sets/<名稱>.list）的順序執行各定義檔的安裝後動作，找不到清單時依套件名的字母序並 [WARN]。
-#/   --tar 路徑   離線包路徑，檔名的版本代號與架構須與本機相同；沒有終端機時必填
+#/   --tar 路徑   離線包路徑，檔名的版本代號與架構須與本機相同；有終端機時可省略，改從 dist/ 挑；沒有終端機時必填
 #/   -y           不再確認；沒有終端機時必填
 #/   --dry-run    只印將執行的指令，不確認、不安裝
 #/
@@ -234,8 +234,14 @@ list_sets() {
 # human_size 檔案：給人看的大小，不足 1 MB 以 KB（進位）、其餘 MB（四捨五入）。
 human_size() {
   local b
-  b=$(stat -c %s "$1")
+  b=$(wc -c <"$1") || return 1
+  b=$((b + 0))
   if ((b < 1048576)); then printf '%d KB' "$(((b + 1023) / 1024))"; else printf '%d MB' "$(((b + 524288) / 1048576))"; fi
+}
+
+# file_date 檔案：修改日期 YYYY-MM-DD。GNU date 用 -r 檔案；BSD（macOS）的 -r 吃秒數，要先用 stat -f 取修改時間。
+file_date() {
+  date -r "$1" +%F 2>/dev/null || date -r "$(stat -f %m "$1")" +%F
 }
 
 # pick_cancel 名稱：選單取消（q 或 EOF）：先說放棄了什麼，再印已問到的值組成的繼續指令，exit 1。
@@ -318,7 +324,7 @@ load_repo_args() {
 }
 
 cmd_build() {
-  local dry=0 set="" release="" arch stage bundle out sets=() idx
+  local dry=0 set="" release="" arch stage bundle out sets=() set_idx="" rel_idx=""
   while (($#)); do
     case "$1" in
       --dry-run) dry=1 ;;
@@ -339,24 +345,23 @@ cmd_build() {
   mapfile -t sets < <(list_sets)
   ((${#sets[@]})) || die_with 2 "沒有任何套件組" "套件組清單放在 sets/<名稱>.list（每行一個套件）"
   # 名稱只從 sets/ 的檔名主幹挑：--set ../x 不在清單裡，跳不出 sets/。
-  if [[ -n "$set" ]]; then
-    idx=$(pick_one_by_name --set "$set" "${sets[@]}") || exit "$?"
-  else
+  # 給了旗標值的先驗證：已知會被拒絕的輸入，不先去問操作者別的。
+  if [[ -n "$set" ]]; then set_idx=$(pick_one_by_name --set "$set" "${sets[@]}") || exit "$?"; fi
+  if [[ -n "$release" ]]; then rel_idx=$(pick_one_by_name --release "$release" "${SUPPORTED_RELEASES[@]}") || exit "$?"; fi
+  if [[ -z "$set_idx" ]]; then
     require_tty "改用 --set 指定套件組名稱（例：--set ${sets[0]}），或在終端機中執行"
-    idx=$(select_one "要為哪個套件組製作離線包？離線包檔名會用它的名稱：" "${sets[@]}") ||
+    set_idx=$(select_one "要為哪個套件組製作離線包？離線包檔名會用它的名稱：" "${sets[@]}") ||
       pick_cancel "套件組"
-    resume_arg --set "${sets[idx - 1]}"
+    resume_arg --set "${sets[set_idx - 1]}"
   fi
-  set=${sets[idx - 1]}
-  if [[ -n "$release" ]]; then
-    idx=$(pick_one_by_name --release "$release" "${SUPPORTED_RELEASES[@]}") || exit "$?"
-  else
+  set=${sets[set_idx - 1]}
+  if [[ -z "$rel_idx" ]]; then
     require_tty "改用 --release 指定離線主機的 Ubuntu 版本代號（例：--release noble），或在終端機中執行"
-    idx=$(select_one "離線主機是哪個 Ubuntu 版本？離線包只能裝在同版本代號的主機上：" "${SUPPORTED_RELEASES[@]}") ||
+    rel_idx=$(select_one "離線主機是哪個 Ubuntu 版本？離線包只能裝在同版本代號的主機上：" "${SUPPORTED_RELEASES[@]}") ||
       pick_cancel "版本代號"
-    resume_arg --release "${SUPPORTED_RELEASES[idx - 1]}"
+    resume_arg --release "${SUPPORTED_RELEASES[rel_idx - 1]}"
   fi
-  release=${SUPPORTED_RELEASES[idx - 1]}
+  release=${SUPPORTED_RELEASES[rel_idx - 1]}
   read_set "$set"
   load_repo_args
   arch=$(host_arch)
@@ -365,7 +370,7 @@ cmd_build() {
 
   # 先印舊檔的大小與日期，操作者才答得出「覆寫」值不值得；--dry-run 不寫檔，所以不問。
   if ((!dry)) && [[ -e "$out" ]]; then
-    printf '舊的離線包：%s（%s，%s）\n' "$out" "$(human_size "$out")" "$(date -r "$out" +%F)" >&2
+    printf '舊的離線包：%s（%s，%s）\n' "$out" "$(human_size "$out")" "$(file_date "$out")" >&2
     confirm_change "覆寫後舊的離線包無法復原。覆寫？" || die "已取消" "舊的離線包沒有被動"
   fi
 
@@ -547,7 +552,7 @@ list_dist_bundles() {
   done | LC_ALL=C sort
 }
 
-# pick_install_tar：沒給 --tar 時的挑選，結果放進 tar（呼叫端的區域變數）。無終端機 exit 2；dist/ 下一個都沒有就 [FAIL]。
+# pick_install_tar：沒給 --tar 時的挑選，結果放進 ASK_VALUE（同 ask_value 的慣例）。無終端機 exit 2；dist/ 下一個都沒有就 [FAIL]。
 # 挑完以 resume_arg 登記 --tar，繼續指令重跑時不再問。
 pick_install_tar() {
   local found=() names=() f idx
@@ -561,8 +566,8 @@ pick_install_tar() {
   for f in "${found[@]}"; do names+=("${f##*/}"); done
   idx=$(select_one "要安裝哪個離線包？只列出 dist/ 下在 $LOCAL_RELEASE 上打包的：" "${names[@]}") ||
     pick_cancel "離線包"
-  tar=${found[idx - 1]}
-  resume_arg --tar "$tar"
+  ASK_VALUE=${found[idx - 1]}
+  resume_arg --tar "$ASK_VALUE"
 }
 
 cmd_install() {
@@ -593,6 +598,7 @@ cmd_install() {
   else
     pick_install_tar
   fi
+  tar=$ASK_VALUE
   # 索引要靠 apt-ftparchive（apt-utils，Ubuntu server 預設已裝）。ADR 0003 否決了把索引放進離線包，所以缺了就停在這裡。
   command -v apt-ftparchive >/dev/null 2>&1 ||
     die "找不到 apt-ftparchive" "先安裝 apt-utils（離線主機上的 .deb 要自備），再重跑"
