@@ -15,6 +15,7 @@ setup_repo() {
   mkdir -p "$REPO_COPY/sets"
   cp "$REPO/offline-pkg.sh" "$REPO_COPY/"
   cp -r "$REPO/lib" "$REPO_COPY/"
+  cp -r "$REPO/packages" "$REPO_COPY/"
   printf '# 網站主機要裝的套件\njq\n\n  curl  \n# 結尾註解\n' >"$REPO_COPY/sets/web.list"
 }
 
@@ -67,6 +68,101 @@ test_container_receives_only_package_names_from_the_list() {
   local line
   line=$(grep '^docker run' "$CALLS")
   assert_eq "jq curl" "${line#* bash /build.sh /out }" "空行、註解行、行首尾空白都該在主機端濾掉"
+}
+
+test_version_pins_reach_the_container_as_name_equals_version() {
+  make_stubs noble
+  setup_repo
+  printf 'jq\ndocker-ce-cli=5:27.*\n  curl=7.81.0-1ubuntu1.16  \n' >"$REPO_COPY/sets/pin.list"
+  offline_pkg build --set pin --release noble
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_eq "jq docker-ce-cli=5:27.* curl=7.81.0-1ubuntu1.16" "$(grep '^docker run' "$CALLS" | sed 's/.* bash \/build.sh \/out //; s/--repo [^ ]* //')"
+}
+
+test_build_rejects_malformed_version_pins_without_calling_docker() {
+  make_stubs noble
+  setup_repo
+  local bad
+  # shellcheck disable=SC2016 # $(id) 是要驗證被拒絕的字面字串
+  for bad in 'jq=' 'jq=1 2' 'jq=1;rm' '=1.0' 'jq==1' 'jq=$(id)'; do
+    printf '%s\n' "$bad" >"$REPO_COPY/sets/bad.list"
+    offline_pkg build --set bad --release noble
+    assert_eq 2 "$RC" "壞的版本指定該結束碼 2：$bad"
+    assert_contains "$ERR" "第 1 行" "要指出是哪一行：$bad"
+  done
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
+# 定義檔 packages/docker.sh 的值（literal 取自 Docker 官方文件，不從定義檔讀回來比）。
+DOCKER_REPO_ARG="--repo https://download.docker.com/linux/ubuntu|https://download.docker.com/linux/ubuntu/gpg|9DC858229FC7DD38854AE2D88D81803C0EBFCD88|stable"
+
+test_set_naming_any_docker_package_adds_the_upstream_repo_for_the_container_only() {
+  make_stubs noble
+  setup_repo
+  local pkg line
+  for pkg in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; do
+    : >"$CALLS"
+    printf 'jq\n%s\n' "$pkg" >"$REPO_COPY/sets/dk.list"
+    offline_pkg build --set dk --release noble
+    assert_eq 0 "$RC" "$pkg：結束碼；stderr：$ERR"
+    line=$(grep '^docker run' "$CALLS")
+    assert_contains "$line" " /out $DOCKER_REPO_ARG jq $pkg" "$pkg 要觸發 --repo，且在套件參數之前"
+  done
+}
+
+test_set_without_a_definition_owned_package_passes_no_repo() {
+  make_stubs noble
+  setup_repo
+  offline_pkg build --set web --release noble
+  assert_not_contains "$(grep '^docker run' "$CALLS")" "--repo"
+}
+
+test_repo_is_added_once_even_when_several_docker_packages_are_listed() {
+  make_stubs noble
+  setup_repo
+  printf 'docker-ce=5:27.*\ndocker-ce-cli=5:27.*\ncontainerd.io\n' >"$REPO_COPY/sets/dk.list"
+  offline_pkg build --set dk --release noble
+  assert_eq 1 "$(grep '^docker run' "$CALLS" | grep -o -e '--repo' | wc -l)"
+}
+
+# 主機端不動 apt，容器也只拿到值：假 apt-get／apt-cache 一次都沒被呼叫，docker run 的 -v 只有輸出目錄與容器腳本。
+test_docker_set_build_leaves_host_apt_alone_and_mounts_only_out_and_the_build_script() {
+  make_stubs noble
+  setup_repo
+  printf 'docker-ce=5:27.*\n' >"$REPO_COPY/sets/dk.list"
+  offline_pkg build --set dk --release noble
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_eq "" "$(grep -E '^(apt-get|apt-cache|apt-ftparchive|dpkg|sudo) ' "$CALLS")" "主機端的 apt 相關指令一個都不該被呼叫"
+  local line mounts
+  line=$(grep '^docker run' "$CALLS")
+  mounts=$(printf '%s\n' "$line" | grep -o -e ' -v [^ ]*' | sed 's/^ -v //; s|^[^:]*:||')
+  assert_eq "/out
+/build.sh:ro" "$mounts" "只掛輸出目錄與容器腳本，不掛定義檔或 /etc/apt"
+  assert_not_contains "$line" "/etc/apt"
+  assert_not_contains "$line" "packages/"
+}
+
+test_dry_run_shows_the_repo_argument() {
+  make_stubs noble
+  setup_repo
+  printf 'docker-ce=5:27.*\n' >"$REPO_COPY/sets/dk.list"
+  offline_pkg build --set dk --release noble --dry-run
+  assert_eq 0 "$RC" "結束碼；stderr：$ERR"
+  assert_contains "$OUT" "$DOCKER_REPO_ARG docker-ce=5:27.*"
+}
+
+# 容器內找不到符合的版本時，容器腳本把可用版本印到 stderr 並結束碼 1；主機端要記成 [FAIL]，清單原樣可見，且不留離線包。
+test_container_version_miss_is_a_host_fail_with_the_available_versions_visible() {
+  make_stubs noble
+  setup_repo
+  printf 'docker-ce=5:99.*\n' >"$REPO_COPY/sets/dk.list"
+  FAKE_DOCKER_RUN_FAIL=1 FAKE_DOCKER_RUN_STDERR=$'✗ 沒有符合的版本：docker-ce=5:99.*\n      5:27.3.0-1\n      5:26.1.3-1' \
+    offline_pkg build --set dk --release noble
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "[FAIL]"
+  assert_contains "$ERR" "5:27.3.0-1" "可用版本清單要原樣出現在操作者看得到的輸出"
+  assert_contains "$ERR" "5:26.1.3-1"
+  assert_no_file "$REPO_COPY/dist/dk-offline-noble-amd64.tar.gz"
 }
 
 test_build_runs_in_ubuntu_container_of_the_release_and_leaves_host_apt_alone() {

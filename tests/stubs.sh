@@ -2,7 +2,7 @@
 # 假的 apt-cache、apt-get、apt-ftparchive、dpkg、systemctl、sudo、docker：放在 $T/bin、排在 PATH 最前面。
 # 每次呼叫記一行到 $T/calls（指令與參數），測試從這裡看腳本做了什麼。
 # 本機版本代號由 $T/os-release（OFFLINE_OS_RELEASE 指向它）決定；假 dpkg 回報的架構預設 amd64（FAKE_DPKG_ARCH 可改）。
-# 假 docker 的開關：FAKE_DOCKER_INFO_FAIL（docker info 失敗）、FAKE_DOCKER_RUN_FAIL（docker run 失敗）；
+# 假 docker 的開關：FAKE_DOCKER_INFO_FAIL（docker info 失敗）、FAKE_DOCKER_RUN_FAIL（docker run 失敗，FAKE_DOCKER_RUN_STDERR 是它印到 stderr 的內容）；
 # 沒有 docker、沒有 dpkg 的情境用 make_safe_path，因為執行測試的機器可能真的裝了它們（WSL 會帶出 Windows 的 docker）。
 
 make_stubs() {
@@ -110,7 +110,10 @@ echo "docker $*" >>"$CALLS"
 case "${1:-}" in
   info) [[ -z "${FAKE_DOCKER_INFO_FAIL:-}" ]] || exit 1; exit 0 ;;
   run)
-    [[ -z "${FAKE_DOCKER_RUN_FAIL:-}" ]] || exit 125
+    if [[ -n "${FAKE_DOCKER_RUN_FAIL:-}" ]]; then
+      [[ -z "${FAKE_DOCKER_RUN_STDERR:-}" ]] || printf "%s\n" "$FAKE_DOCKER_RUN_STDERR" >&2
+      exit 125
+    fi
     shift
     while (($#)); do
       if [[ "$1" == -v ]]; then

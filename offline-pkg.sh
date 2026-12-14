@@ -12,7 +12,7 @@
 #/ build：在【有網路的電腦】執行，需要 docker（操作者在 docker 群組裡，不用 sudo）。
 #/ 在 ubuntu:<版本代號> 容器內為套件組下載全部套件與相依的 .deb，寫出
 #/ dist/<套件組>-offline-<版本代號>-<架構>.tar.gz；離線包只能裝在同版本代號與架構的離線主機上。
-#/   --set 名稱       套件組，讀 sets/<名稱>.list（每行一個套件，空行與 # 開頭的行忽略）
+#/   --set 名稱       套件組，讀 sets/<名稱>.list（每行一個套件，可寫 名稱=版本，例 docker-ce=5:27.*；空行與 # 開頭的行忽略）
 #/   --release 代號   離線主機的 Ubuntu 版本代號，支援：jammy、noble
 #/   --dry-run        只印將執行的指令，不下載、不寫檔
 #/
@@ -218,22 +218,61 @@ host_arch() {
   esac
 }
 
-# read_set 名稱：把 sets/<名稱>.list 的套件名讀進 SET_PKGS。空行與 # 開頭的行忽略、去掉行首尾空白。
-# 套件名只收 apt 的套件名字元；版本指定（名稱=版本）尚未支援，不當成套件名傳下去（也避免被當成 apt 選項）。
+# read_set 名稱：把 sets/<名稱>.list 讀進 SET_PKGS（套件名）與 SET_ARGS（傳給容器的寫法：名稱 或 名稱=版本）。
+# 空行與 # 開頭的行忽略、去掉行首尾空白。版本可含 epoch（5:）與 * ? 萬用字元，由容器內的 build-in-container.sh 換成確切版本；
+# 名稱與版本都只收固定字元，不當成 apt 選項，也不讓 shell 特殊字元傳下去。
 SET_PKGS=()
+SET_ARGS=()
 read_set() {
-  local file="$REPO_DIR/sets/$1.list" line n=0
+  local file="$REPO_DIR/sets/$1.list" line n=0 name ver
   SET_PKGS=()
+  SET_ARGS=()
   while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
     line=${line#"${line%%[![:space:]]*}"}
     line=${line%"${line##*[![:space:]]}"}
     if [[ -z "$line" || "$line" == "#"* ]]; then continue; fi
-    [[ "$line" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] ||
-      die_with 2 "套件組 $1 第 $n 行不是有效的套件名：$line" "每行一個套件名（小寫英數與 . + -）；版本指定尚未支援"
-    SET_PKGS+=("$line")
+    name=${line%%=*}
+    [[ "$name" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] ||
+      die_with 2 "套件組 $1 第 $n 行不是有效的套件名：$line" "每行一個套件名（小寫英數與 . + -），可接 =版本"
+    if [[ "$line" == *=* ]]; then
+      ver=${line#*=}
+      [[ "$ver" =~ ^[A-Za-z0-9][A-Za-z0-9.+:~*?_-]*$ ]] ||
+        die_with 2 "套件組 $1 第 $n 行的版本指定不合法：$line" "例：docker-ce=5:27.*（版本只收英數與 . + : ~ * ? _ -）"
+    fi
+    SET_PKGS+=("$name")
+    SET_ARGS+=("$line")
   done <"$file"
   ((${#SET_PKGS[@]})) || die_with 2 "套件組 $1 沒有任何套件：$file" "每行寫一個套件名"
+}
+
+# load_repo_args：清單點到套件定義檔（packages/*.sh）所屬的套件時，把該定義檔的上游來源整理成 REPO_ARGS
+# （每個定義檔一組 `--repo` 與「網址|金鑰網址|指紋|apt元件」）。定義檔在【子 shell】裡 source 讀值，
+# 容器只拿到這四個值，不拿到定義檔（ADR 0002、0004）。
+REPO_ARGS=()
+load_repo_args() {
+  local def pkg hit v seen=" " vals=()
+  REPO_ARGS=()
+  for def in "$REPO_DIR"/packages/*.sh; do
+    [[ -f "$def" ]] || continue
+    mapfile -t vals < <(
+      # shellcheck disable=SC1090 # 定義檔是動態路徑
+      . "$def" || exit 1
+      printf '%s\n' "${PKG_REPO_URL:-}" "${PKG_REPO_KEY_URL:-}" "${PKG_REPO_KEY_FPR:-}" "${PKG_REPO_COMPONENT:-}" \
+        ${PKG_PACKAGES[@]+"${PKG_PACKAGES[@]}"}
+    ) || die "無法讀取套件定義檔：$def"
+    [[ -n "${vals[0]}" ]] || continue
+    hit=0
+    for pkg in "${SET_PKGS[@]}"; do
+      for v in "${vals[@]:4}"; do if [[ "$v" == "$pkg" ]]; then hit=1; fi; done
+    done
+    if ((hit)) && [[ "$seen" != *" $def "* ]]; then
+      [[ -n "${vals[1]}" && -n "${vals[2]}" && -n "${vals[3]}" ]] ||
+        die "套件定義檔的上游來源不完整：$def" "PKG_REPO_URL、PKG_REPO_KEY_URL、PKG_REPO_KEY_FPR、PKG_REPO_COMPONENT 都要宣告"
+      REPO_ARGS+=(--repo "${vals[0]}|${vals[1]}|${vals[2]}|${vals[3]}")
+      seen+="$def "
+    fi
+  done
 }
 
 cmd_build() {
@@ -262,6 +301,7 @@ cmd_build() {
   [[ "$set" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f "$REPO_DIR/sets/$set.list" ]] ||
     die_with 2 "找不到套件組：$set" "套件組清單放在 sets/<名稱>.list"
   read_set "$set"
+  load_repo_args
   arch=$(host_arch)
   bundle=$(bundle_name "$set" "$release-$arch")
   out="$REPO_DIR/dist/$bundle"
@@ -290,7 +330,7 @@ cmd_build() {
   # 之後打包在這裡以操作者身分做，所以 dist/ 下的檔案歸操作者，全程不經 sudo。
   if run "$dry" docker run --rm -e "HOST_UID=$(id -u)" -e "HOST_GID=$(id -g)" \
     -v "$stage:/out" -v "$REPO_DIR/lib/build-in-container.sh:/build.sh:ro" \
-    "ubuntu:$release" bash /build.sh /out "${SET_PKGS[@]}"; then
+    "ubuntu:$release" bash /build.sh /out ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} "${SET_ARGS[@]}"; then
     pass "下載"
   else
     fail "下載（docker run 失敗）"
