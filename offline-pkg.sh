@@ -260,7 +260,10 @@ load_repo_args() {
       . "$def" || exit 1
       printf '%s\n' "${PKG_REPO_URL:-}" "${PKG_REPO_KEY_URL:-}" "${PKG_REPO_KEY_FPR:-}" "${PKG_REPO_COMPONENT:-}" \
         ${PKG_PACKAGES[@]+"${PKG_PACKAGES[@]}"}
-    ) || die "無法讀取套件定義檔：$def"
+    )
+    # 子 shell 的結束碼進不了 mapfile；source 失敗時 vals 是空的，在這裡擋下，免得後面變成 unbound variable。
+    ((${#vals[@]} >= 4)) ||
+      die "無法讀取套件定義檔：${def#"$REPO_DIR"/}" "定義檔只能有變數宣告與 post_install，source 時不可失敗"
     [[ -n "${vals[0]}" ]] || continue
     hit=0
     for pkg in "${SET_PKGS[@]}"; do

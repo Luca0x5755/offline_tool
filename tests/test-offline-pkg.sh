@@ -165,6 +165,18 @@ test_container_version_miss_is_a_host_fail_with_the_available_versions_visible()
   assert_no_file "$REPO_COPY/dist/dk-offline-noble-amd64.tar.gz"
 }
 
+# 定義檔壞掉（source 失敗）時，要清楚說是哪個檔案，不是 unbound variable 之類的 shell 錯誤，也不呼叫 docker。
+test_broken_package_definition_fails_clearly_without_calling_docker() {
+  make_stubs noble
+  setup_repo
+  printf 'return 1\n' >"$REPO_COPY/packages/broken.sh"
+  offline_pkg build --set web --release noble
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "packages/broken.sh" "要指出是哪個定義檔"
+  assert_not_contains "$ERR" "unbound variable"
+  assert_not_contains "$(cat "$CALLS")" "docker"
+}
+
 test_build_runs_in_ubuntu_container_of_the_release_and_leaves_host_apt_alone() {
   make_stubs jammy
   setup_repo

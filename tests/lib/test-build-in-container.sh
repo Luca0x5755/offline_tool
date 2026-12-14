@@ -62,7 +62,9 @@ SH
 # --show-keys --with-colons 檔案：印主金鑰指紋（FAKE_GPG_FPR）與其後的子金鑰指紋；--dearmor -o 輸出 [輸入]：寫出輸出檔。
 echo "gpg $*" >>"$CALLS"
 case "$1" in
-  --show-keys) printf "pub:-:4096:1:ABCDEF::::::scESC:\nfpr:::::::::%s:\nsub:-:4096:1:123456::::::s:\nfpr:::::::::SUBKEYFPR000:\n" "${FAKE_GPG_FPR:-}" ;;
+  --show-keys)
+    printf "pub:-:4096:1:ABCDEF::::::scESC:\nfpr:::::::::%s:\nsub:-:4096:1:123456::::::s:\nfpr:::::::::SUBKEYFPR000:\n" "${FAKE_GPG_FPR:-}"
+    [[ -z "${FAKE_GPG_EXTRA_PUB:-}" ]] || printf "pub:-:4096:1:EVIL01::::::scESC:\nfpr:::::::::EVILFPR000:\n" ;;
   --dearmor) printf "dearmored\n" >"$3" ;;
   *) exit 2 ;;
 esac
@@ -332,6 +334,17 @@ test_under_test_the_apt_write_locations_must_be_redirected() {
   in_container jq
   assert_eq 2 "$RC" "沒有 --repo 也一樣擋，缺接縫變數就是測試寫錯"
   assert_contains "$ERR" "BUILD_APT_SOURCES_DIR"
+}
+
+# 金鑰檔裡若多夾了別把主金鑰，dearmor 後 apt 會一併信任它：只核對第一個指紋不夠，主金鑰必須剛好一把。
+test_repo_key_file_with_a_second_primary_key_is_rejected() {
+  make_container_stubs
+  FAKE_GPG_FPR=$DOCKER_FPR FAKE_GPG_EXTRA_PUB=1 FAKE_DEBS="docker-ce_1_amd64.deb|docker-ce|1" \
+    in_container --repo "$REPO_ARG" docker-ce
+  assert_eq 1 "$RC"
+  assert_contains "$ERR" "主金鑰"
+  assert_no_file "$T/etc-sources/offline-pkg-1.list"
+  assert_no_file "$T/etc-keyrings/offline-pkg-1.gpg"
 }
 
 run_tests

@@ -35,7 +35,9 @@ fi
 [[ -d "$out" ]] || die "輸出目錄不存在：$out"
 
 # 成功或失敗都要還給操作者：失敗時 apt 已留下 root 的 lock 與 partial，不還的話主機端刪不掉暫存目錄。
-hand_back() { chown -R "$HOST_UID:$HOST_GID" "$out"; }
+# 暫存的金鑰檔（keytmp，加上游來源時才有）一併清掉，各條失敗路徑都不留。
+hand_back() { rm -f "${keytmp:-}"; chown -R "$HOST_UID:$HOST_GID" "$out"; }
+keytmp=""
 trap hand_back EXIT
 
 status_src=${BUILD_DPKG_STATUS:-/var/lib/dpkg/status}
@@ -67,6 +69,12 @@ if ((${#repos[@]})); then
     n=$((n + 1))
     IFS='|' read -r url key_url want_fpr component <<<"$repo"
     curl -fsSL "$key_url" -o "$keytmp" || die "取不到金鑰：$key_url" "    確認有網路的電腦能連上這個網址"
+    # 金鑰檔裡的主金鑰必須剛好一把：多夾一把的話，dearmor 後 apt 會一併信任它，只核對第一個指紋擋不住。
+    primary_count=$(gpg --show-keys --with-colons "$keytmp" | awk -F: '$1 == "pub" {n++} END {print n + 0}') ||
+      die "讀不出金鑰內容：$key_url"
+    if [[ "$primary_count" != 1 ]]; then
+      die "金鑰檔裡有 $primary_count 把主金鑰，應該剛好一把，不加入來源：$url" "    金鑰網址的內容可能被換掉"
+    fi
     got_fpr=$(gpg --show-keys --with-colons "$keytmp" | awk -F: '$1 == "fpr" && !seen {print $10; seen = 1}') ||
       die "讀不出金鑰指紋：$key_url"
     want_norm=$(printf '%s' "$want_fpr" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
